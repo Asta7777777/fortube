@@ -224,7 +224,11 @@ impl Player {
         unsafe { self.web.DocumentTitle(&mut ptr).ok()? }
         let title = take_pwstr(ptr);
         let clean = title.trim().trim_end_matches(" - YouTube");
-        (!clean.is_empty() && clean != "YouTube").then(|| clean.chars().take(100).collect())
+        (!clean.is_empty()
+            && clean != "YouTube"
+            && !clean.contains("://")
+            && !clean.contains("io.github.asta7777777.fortube"))
+        .then(|| clean.chars().take(100).collect())
     }
     #[cfg(test)]
     pub fn audio(&self) -> bool {

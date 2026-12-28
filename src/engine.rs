@@ -155,7 +155,15 @@ impl Engine {
         }
         if let Some(c) = clip(url) {
             if !self.full && !url.contains("/embed/") {
-                return Some(c.url(true));
+                // Honor the player's own "Watch on YouTube" link if embedding
+                // is restricted. Sending it straight back to the same embed loops.
+                if self.current.starts_with("https://www.youtube.com/embed/")
+                    && clip(&self.current).is_some_and(|last| last.id == c.id)
+                {
+                    self.full = true;
+                } else {
+                    return Some(c.url(true));
+                }
             }
             self.recent.retain(|prev| prev.id != c.id);
             self.recent.insert(0, c);
@@ -319,6 +327,15 @@ mod tests {
         assert!(e.back.is_empty());
         e.unload();
         assert!(e.current.is_empty());
+    }
+    #[test]
+    fn watch_on_youtube_can_leave_a_restricted_embed() {
+        let c = clip("https://youtu.be/01a_bcDdE-2").unwrap();
+        let mut engine = Engine::default();
+        engine.visit(&c.url(true));
+        assert!(engine.visit(&c.url(false)).is_none());
+        assert!(engine.full);
+        assert_eq!(engine.current, c.url(false));
     }
     #[test]
     fn protect() {
