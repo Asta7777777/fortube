@@ -35,6 +35,7 @@ pub enum Action {
     Skip,
     Stop,
     Install,
+    Package,
     Watch,
     Startup,
     Exit,
@@ -46,6 +47,7 @@ pub type Map = Vec<(RECT, Action)>;
 #[derive(Default)]
 pub struct View {
     pub tasks: bool,
+    pub titles: Vec<(String, String)>,
     pub active: bool,
     pub loading: bool,
     pub missing: bool,
@@ -364,15 +366,16 @@ impl Canvas<'_> {
                 0,
             );
             self.button(
-                Install,
+                Package,
                 39,
                 400,
                 300,
                 49,
-                "Скачать с сайта Microsoft  ↗",
+                "Установить через WinGet",
                 PLUM,
                 WHITE,
             );
+            self.button(Install, 357, 400, 240, 49, "Сайт Microsoft  ↗", PLUM, WHITE);
         } else {
             self.label(
                 40,
@@ -455,7 +458,11 @@ impl Canvas<'_> {
                     39,
                     &format!(
                         "▶    Снова открыть   ·   {}    /    {}:{:02}",
-                        c.id,
+                        v.titles
+                            .iter()
+                            .find(|(id, _)| id == &c.id)
+                            .map(|p| &p.1)
+                            .unwrap_or(&c.id),
                         c.start / 60,
                         c.start % 60
                     ),
@@ -493,6 +500,156 @@ impl Canvas<'_> {
             LIME,
         );
     }
+    fn circle(&self, x: i32, y: i32, r: i32, c: u32) {
+        unsafe {
+            let b = CreateSolidBrush(rgb(c));
+            let old = SelectObject(self.d, b);
+            let pen = SelectObject(self.d, GetStockObject(NULL_PEN));
+            Ellipse(
+                self.d,
+                self.s(x - r),
+                self.s(y - r),
+                self.s(x + r),
+                self.s(y + r),
+            );
+            SelectObject(self.d, pen);
+            SelectObject(self.d, old);
+            DeleteObject(b);
+        }
+    }
+    fn mark(&self, x: i32, y: i32, id: usize) {
+        let (name, _, initial, c) = APPS[id];
+        let (cx, cy) = (x + 15, y + 15);
+        let dot = |r, c| self.circle(cx, cy, r, c);
+        let shape = |pts: &[(i32, i32)], c| {
+            self.poly(
+                &pts.iter().map(|(i, j)| (x + i, y + j)).collect::<Vec<_>>(),
+                c,
+            )
+        };
+        match name {
+            "Google Chrome" => {
+                dot(15, 0x24ad65);
+                shape(
+                    &[(3, 6), (9, 1), (15, 0), (22, 2), (28, 8), (15, 9), (9, 17)],
+                    0xef4e3e,
+                );
+                shape(
+                    &[
+                        (15, 8),
+                        (28, 8),
+                        (30, 14),
+                        (28, 22),
+                        (22, 28),
+                        (15, 30),
+                        (21, 17),
+                    ],
+                    0xfbbf34,
+                );
+                dot(8, WHITE);
+                dot(6, 0x3480ee);
+            }
+            "Medal" => {
+                dot(15, INK);
+                shape(
+                    &[
+                        (4, 12),
+                        (9, 8),
+                        (15, 12),
+                        (15, 19),
+                        (9, 15),
+                        (9, 21),
+                        (4, 18),
+                    ],
+                    0xffb235,
+                );
+                shape(
+                    &[
+                        (26, 12),
+                        (21, 8),
+                        (15, 12),
+                        (15, 19),
+                        (21, 15),
+                        (21, 21),
+                        (26, 18),
+                    ],
+                    WHITE,
+                );
+            }
+            "Wallpaper Engine" => {
+                dot(15, 0x237ebd);
+                self.fill(x + 5, y + 7, 20, 14, WHITE);
+                self.fill(x + 7, y + 9, 16, 10, 0x237ebd);
+                self.fill(x + 12, y + 22, 6, 2, WHITE);
+                self.circle(cx, y + 14, 3, WHITE);
+            }
+            "Epic Games Launcher" => {
+                shape(&[(2, 0), (28, 0), (28, 24), (15, 30), (2, 24)], INK);
+                self.label(x + 1, y + 1, 28, 21, "EPIC", 10, WHITE, 730, DT_CENTER);
+                self.fill(x + 11, y + 21, 8, 2, WHITE);
+            }
+            "Discord" => {
+                dot(15, 0x5865f2);
+                shape(
+                    &[
+                        (4, 19),
+                        (8, 9),
+                        (12, 8),
+                        (13, 10),
+                        (17, 10),
+                        (18, 8),
+                        (22, 9),
+                        (26, 19),
+                        (21, 22),
+                        (19, 20),
+                        (11, 20),
+                        (9, 22),
+                    ],
+                    WHITE,
+                );
+                self.circle(x + 11, cy, 2, 0x5865f2);
+                self.circle(x + 19, cy, 2, 0x5865f2);
+            }
+            "Spotify" => {
+                dot(15, 0x23ce69);
+                for j in 0..3 {
+                    let t = 9 + 5 * j;
+                    shape(
+                        &[
+                            (6 + j, t),
+                            (14, t - 1),
+                            (24 - j, t + 2),
+                            (23 - j, t + 5),
+                            (14, t + 2),
+                            (6 + j, t + 3),
+                        ],
+                        INK,
+                    );
+                }
+            }
+            "Scope X" => {
+                dot(14, INK);
+                dot(11, 0xfe8569);
+                self.fill(x, y + 14, 30, 2, INK);
+                self.fill(x + 14, y, 2, 30, INK);
+                dot(4, WHITE);
+            }
+            _ => {
+                dot(15, c);
+                self.label(
+                    x,
+                    y - 1,
+                    30,
+                    30,
+                    initial,
+                    if initial.len() > 1 { 13 } else { 17 },
+                    INK,
+                    740,
+                    DT_CENTER,
+                );
+            }
+        }
+    }
     fn check(&self, x: i32, y: i32, on: bool) {
         self.fill(x, y, 19, 19, if on { PLUM } else { 0x9d9fb5 });
         if on {
@@ -514,11 +671,7 @@ impl Canvas<'_> {
     fn review(&mut self) {
         use Action::*;
         let (w, h, v, s) = (self.w, self.h, self.v, &self.v.snap);
-        let pct = if s.total > 0 {
-            100 - s.free * 100 / s.total
-        } else {
-            0
-        };
+        let pct = 100_u64.saturating_sub((s.free * 100).checked_div(s.total).unwrap_or(100));
         self.fill(0, 56, w, 106, PLUM);
         for i in 0..3 {
             let x = w - 368 + i * 40;
@@ -650,9 +803,8 @@ impl Canvas<'_> {
                 self.fill(0, y, w - 12, 50, if hot { 0xe3e1ff } else { LILAC });
             }
             self.check(24, y + 15, r.selected);
-            let (name, _, initial, c) = APPS[r.group];
-            self.fill(62, y + 10, 30, 30, c);
-            self.label(62, y + 9, 30, 30, initial, 18, INK, 760, DT_CENTER);
+            let name = APPS[r.group].0;
+            self.mark(62, y + 10, r.group);
             self.label(105, y, w - 578, 50, name, 17, INK, 650, 0);
             self.label(
                 w - 474,
@@ -924,7 +1076,9 @@ mod tests {
                 GdiFlush();
                 let data = std::slice::from_raw_parts(ptr.cast::<u8>(), (w * h * 4) as usize);
                 let rgb: Vec<_> = data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|x| [x[2], x[1], x[0]])
                     .collect();
                 let mut writer = png::Encoder::new(

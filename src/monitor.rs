@@ -434,4 +434,58 @@ mod tests {
         assert!(s.total > 0);
         assert!(s.plan().is_empty());
     }
+    #[test]
+    fn only_a_reviewed_fixture_can_be_stopped() {
+        use std::{
+            fs,
+            process::{Command, Stdio},
+        };
+        // The only candidate is a disposable copy of this test harness.
+        if std::env::var_os("FORTUBE_SLEEP_FIXTURE").is_some() {
+            std::thread::sleep(Duration::from_secs(8));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ForTube-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("MedalHelper.exe");
+        fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+        let mut fixture = Command::new(&file)
+            .env("FORTUBE_SLEEP_FIXTURE", "1")
+            .args([
+                "--exact",
+                "monitor::tests::only_a_reviewed_fixture_can_be_stopped",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let eligible = unsafe { same_session(fixture.id()) };
+        if eligible {
+            let record = unsafe {
+                let h = Owned(OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    fixture.id(),
+                ));
+                target(h.0).unwrap()
+            };
+            assert_eq!(record.pid, fixture.id());
+            assert_eq!(Some(record.group), app_for("MedalHelper.exe"));
+            assert!(!stop(Target {
+                born: record.born + 1,
+                ..record
+            }));
+            assert!(!stop(Target {
+                group: record.group + 1,
+                ..record
+            }));
+            assert!(fixture.try_wait().unwrap().is_none());
+            assert!(stop(record));
+            assert!(!stop(record));
+        } else {
+            // A Windows service session is never an eligible desktop.
+            fixture.kill().unwrap();
+        }
+        fixture.wait().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

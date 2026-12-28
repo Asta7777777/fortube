@@ -166,6 +166,23 @@ impl Player {
             let _ = self.controller.SetIsVisible(show);
         }
     }
+    pub fn title(&self) -> Option<String> {
+        let mut ptr = PWSTR::null();
+        unsafe { self.web.DocumentTitle(&mut ptr).ok()? }
+        let title = take_pwstr(ptr);
+        let clean = title.trim().trim_end_matches(" - YouTube");
+        (!clean.is_empty() && clean != "YouTube").then(|| clean.chars().take(100).collect())
+    }
+    #[cfg(test)]
+    pub fn audio(&self) -> bool {
+        let mut playing = windows_core::BOOL::default();
+        unsafe {
+            self.web
+                .cast::<ICoreWebView2_8>()
+                .is_ok_and(|v| v.IsDocumentPlayingAudio(&mut playing).is_ok())
+                && playing.as_bool()
+        }
+    }
     pub fn ram(&self) -> Option<u64> {
         unsafe {
             let items = self

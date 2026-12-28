@@ -549,6 +549,37 @@ impl App {
                 }
             }
             Unload => self.unload(),
+            Package => {
+                let winget = std::env::var_os("LOCALAPPDATA")
+                    .map(std::path::PathBuf::from)
+                    .map(|p| p.join("Microsoft").join("WindowsApps").join("winget.exe"));
+                let success = winget.is_some_and(|p| {
+                    std::process::Command::new(p)
+                        .args([
+                            "install",
+                            "--id",
+                            "Microsoft.EdgeWebView2Runtime",
+                            "--exact",
+                            "--source",
+                            "winget",
+                        ])
+                        .spawn()
+                        .is_ok_and(|mut child| {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                            true
+                        })
+                });
+                if !success {
+                    MessageBoxW(
+                        self.hwnd,
+                        w!("WinGet недоступен. Открой сайт Microsoft и скачай Evergreen Runtime."),
+                        NAME,
+                        MB_ICONINFORMATION,
+                    );
+                }
+            }
             Install => {
                 let result = ShellExecuteW(
                     self.hwnd,
@@ -691,6 +722,14 @@ impl App {
                 }
                 if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     let native = monitor::my_ram();
+                    if let (Some(p), Some(c)) = (&self.player, engine::clip(&self.v.engine.current))
+                    {
+                        if let Some(title) = p.title() {
+                            self.v.titles.retain(|(id, _)| id != &c.id);
+                            self.v.titles.insert(0, (c.id, title));
+                            self.v.titles.truncate(6);
+                        }
+                    }
                     let runtime = self.player.as_ref().and_then(Player::ram);
                     if self.v.native.div_ceil(1048576) != native.div_ceil(1048576)
                         || self.v.runtime != runtime
@@ -774,7 +813,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
 unsafe fn create() -> Option<App> {
     let module = GetModuleHandleW(null());
     let class = wide(monitor::CLASS);
-    let icon = LoadIconW(module, 1_usize as *const u16);
+    let icon = LoadIconW(module, std::ptr::without_provenance(1));
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wnd),
         hInstance: module,
@@ -942,6 +981,43 @@ mod tests {
                     a.action(Action::Video);
                     a.action(Action::Unload);
                     assert!(!a.v.active && a.player.is_none() && a.pending.is_none());
+                });
+            }
+            if let Some(link) = std::env::var("FORTUBE_VIDEO_LINK")
+                .ok()
+                .filter(|s| !s.is_empty())
+            {
+                let closed = Instant::now();
+                wait(|| closed.elapsed() > Duration::from_secs(5));
+                println!("AFTER_UNLOAD bytes={}", monitor::my_ram());
+                let dest = engine::resolve(&link, true).expect("Invalid test URL");
+                assert!(dest.starts_with("https://www.youtube.com/embed/"));
+                APP.with_borrow_mut(|a| a.as_mut().unwrap().navigate(dest.clone()));
+                wait(|| APP.with_borrow(|a| !a.as_ref().unwrap().v.loading));
+                wait(|| {
+                    APP.with_borrow(|a| {
+                        a.as_ref()
+                            .unwrap()
+                            .v
+                            .engine
+                            .current
+                            .starts_with("https://www.youtube.com/embed/")
+                    })
+                });
+                let start = Instant::now();
+                wait(|| start.elapsed() > Duration::from_secs(8));
+                APP.with_borrow_mut(|a| {
+                    let a = a.as_mut().unwrap();
+                    let p = a.player.as_ref().unwrap();
+                    println!(
+                        "EMBED_VIEW native={} player={:?} has_audio={} has_title={}",
+                        monitor::my_ram(),
+                        p.ram(),
+                        p.audio(),
+                        p.title().is_some()
+                    );
+                    a.action(Action::Unload);
+                    assert!(a.player.is_none() && !a.v.active);
                 });
             }
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
