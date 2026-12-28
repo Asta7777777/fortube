@@ -1,0 +1,22 @@
+name: Retire the previous ForTube executable
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/retire.yml']
+permissions:
+  contents: write
+jobs:
+  retire:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove the superseded release and preserve source history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="Asta7777777/fortube"
+          [[ "$GITHUB_REPOSITORY" == "$repo" ]]
+          [[ "$(gh api "repos/$repo/commits/v1.0.0" --jq .sha)" == "c8b0e4f584c280cfffc170ed2fba14e85c4404ed" ]]
+          gh release delete v1.0.0 --yes --repo "$repo"
+          gh api "repos/$repo/releases" --jq '[.[].tag_name]' | tee releases.json
+          jq -e 'index("v1.0.0") == null' releases.json
