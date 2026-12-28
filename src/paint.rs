@@ -55,6 +55,7 @@ pub type Map = Vec<(RECT, Action)>;
 pub struct View {
     pub tasks: bool,
     pub title: String,
+    pub direct_file: bool,
     pub width: u32,
     pub height: u32,
     pub duration: u64,
@@ -309,16 +310,20 @@ impl Canvas<'_> {
         self.button(Back, 8, 62, 46, 38, "←", PAPER, INK);
         self.fill(60, 62, w - 367, 38, WHITE);
         self.button(Search, w - 377, 62, 70, 38, "Найти", PLUM, WHITE);
-        self.button(
-            Mode,
-            w - 300,
-            62,
-            154,
-            38,
-            if v.eco { "До 360p" } else { "До 720p" },
-            PAPER,
-            INK,
-        );
+        if v.direct_file {
+            self.label(w - 300, 62, 154, 38, "Исходное", 15, MUTED, 600, DT_CENTER);
+        } else {
+            self.button(
+                Mode,
+                w - 300,
+                62,
+                154,
+                38,
+                if v.eco { "До 360p" } else { "До 720p" },
+                PAPER,
+                INK,
+            );
+        }
         self.button(Unload, w - 139, 62, 131, 38, "Закрыть", INK, WHITE);
         if v.browse {
             self.label(28, 114, w - 200, 40, &v.list_title, 21, INK, 720, 0);
@@ -1081,11 +1086,7 @@ pub unsafe fn frame(dc: HDC, r: RECT, f: &crate::player::Frame) {
     let hdr = &mut info.bmiHeader;
     hdr.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     hdr.biWidth = (f.stride / 4) as i32;
-    hdr.biHeight = if f.bottom_up {
-        f.h as i32
-    } else {
-        -(f.h as i32)
-    };
+    hdr.biHeight = -(f.h as i32);
     hdr.biBitCount = 32;
     hdr.biPlanes = 1;
     let (mut w, mut h) = (a, b);

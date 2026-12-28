@@ -350,6 +350,7 @@ impl App {
         if let youtube::Input::Search(t) = &input {
             self.v.list_title = t.clone();
         }
+        self.v.direct_file = matches!(&input, youtube::Input::File(_) | youtube::Input::Https(_));
         self.v.active = true;
         self.v.loading = true;
         self.player = Some(player::start(
@@ -1151,7 +1152,19 @@ mod tests {
                 let a = a.as_mut().unwrap();
                 let f = a.v.frame.as_ref().unwrap();
                 assert_eq!((f.w, f.h), (1280, 720));
-                assert!(f.pixels.iter().any(|&b| b > 180));
+                // Our reference pattern has a black patch at the upper left
+                // and a bright moving band in the corresponding lower row.
+                let at = |row: usize| {
+                    let i = (row * 1280 + 80) * 4;
+                    *f.pixels[i..i + 3].iter().max().unwrap()
+                };
+                println!(
+                    "PATTERN upper={} lower={} timestamp={}",
+                    at(135),
+                    at(585),
+                    f.ms
+                );
+                assert!(at(135) < 30 && at(585) > 180, "vertical orientation failed");
                 assert!(a.v.duration > 11000);
                 assert!(a.rendered > 1);
                 a.action(Action::Toggle);

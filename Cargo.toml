@@ -12,7 +12,7 @@ name = "ForTube"
 path = "src/main.rs"
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 strip = true
 codegen-units = 1

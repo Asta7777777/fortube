@@ -7,6 +7,7 @@ mod engine;
 mod monitor;
 #[cfg(windows)]
 mod paint;
+mod pixels;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]

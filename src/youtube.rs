@@ -364,6 +364,29 @@ mod tests {
         assert!(matches!(input("youtu.be/01a_bcDdE-2"), Ok(Input::Watch(_))));
     }
     #[test]
+    fn quality_limit_always_keeps_audio() {
+        let v = serde_json::json!({
+            "playabilityStatus":{"status":"OK"},
+            "videoDetails":{"videoId":c().id,"title":"Test"},
+            "streamingData":{
+                "formats":[{"height":360,"url":format!("{URL}&combined"),"mimeType":"video/mp4; codecs=\"avc1, mp4a\""}],
+                "adaptiveFormats":[
+                    {"height":1080,"url":format!("{URL}&big"),"mimeType":"video/mp4; codecs=\"avc1\""},
+                    {"height":720,"url":format!("{URL}&video"),"mimeType":"video/mp4; codecs=\"avc1\""},
+                    {"url":format!("{URL}&audio"),"mimeType":"audio/mp4; codecs=\"mp4a\""}
+                ]
+            }
+        });
+        let page = format!("var ytInitialPlayerResponse = {v};");
+        let eco = watch(&page, c(), 360).unwrap();
+        assert!(eco.video.ends_with("&combined") && eco.audio.is_none());
+        let balanced = watch(&page, c(), 720).unwrap();
+        assert!(balanced.video.ends_with("&video"));
+        assert!(balanced.audio.unwrap().ends_with("&audio"));
+        let missing = watch(&page.replace("audio/mp4", "audio/webm"), c(), 720).unwrap();
+        assert!(missing.video.ends_with("&combined"));
+    }
+    #[test]
     fn direct_video_input() {
         let url = "https://media.example/clock.mp4?sample=1";
         assert!(matches!(input(url),Ok(Input::Https(value)) if value==url));
@@ -397,8 +420,36 @@ fn public_playback_probe() {
         Ok(items) => println!("YT_SEARCH public_results={}", items.len()),
         Err(e) => println!("YT_SEARCH unavailable={e}"),
     }
-    match open(id, 720) {
-        Ok(s) => println!("YT_SOURCE public_format={}", s.item.length),
-        Err(e) => println!("YT_SOURCE unavailable={e}"),
+    use crate::player::{self, Event};
+    use std::time::{Duration, Instant};
+    let p = player::start(std::ptr::null_mut(), Input::Watch(id), 720, 80);
+    let at = Instant::now();
+    let mut rendered = 0;
+    let mut peak = 0;
+    while at.elapsed() < Duration::from_secs(40) {
+        while let Ok(message) = p.rx.try_recv() {
+            match message {
+                Event::Failed(reason) => {
+                    println!("YT_SOURCE unavailable={reason}");
+                    return;
+                }
+                Event::Open { width, height, .. } => println!("YT_OPEN {width}x{height}"),
+                Event::End { .. } => return,
+                _ => {}
+            }
+        }
+        if let Some(frame) = p.take() {
+            rendered += 1;
+            peak = peak.max(crate::monitor::my_ram());
+            if frame.ms >= 6000 {
+                println!(
+                    "YT_DECODE test_host frames={rendered} through_ms={} peak={peak}",
+                    frame.ms
+                );
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(12));
     }
+    println!("YT_SOURCE timed out");
 }

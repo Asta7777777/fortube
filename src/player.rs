@@ -65,7 +65,7 @@ pub struct Frame {
     pub w: u32,
     pub h: u32,
     pub stride: u32,
-    pub bottom_up: bool,
+
     pub ms: u64,
 }
 type Slot = Arc<Mutex<Option<Frame>>>;
@@ -171,18 +171,10 @@ impl Drop for Media {
         }
     }
 }
-unsafe fn reader(url: &HSTRING, advanced: bool) -> windows_core::Result<IMFSourceReader> {
+unsafe fn reader(url: &HSTRING) -> windows_core::Result<IMFSourceReader> {
     let mut at = None;
     MFCreateAttributes(&mut at, 3)?;
     let attrs = at.unwrap();
-    attrs.SetUINT32(
-        if advanced {
-            &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING
-        } else {
-            &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING
-        },
-        1,
-    )?;
     attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
     let r = MFCreateSourceReaderFromURL(url, &attrs)?;
     r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -205,7 +197,7 @@ struct ImageLayout {
     w: u32,
     h: u32,
     stride: u32,
-    bottom_up: bool,
+    matrix: crate::pixels::Matrix,
 }
 impl ImageLayout {
     unsafe fn read(mt: &IMFMediaType) -> Outcome<Self> {
@@ -214,19 +206,19 @@ impl ImageLayout {
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 1920 * 1080 {
             return Err("Выбери видео с разрешением до 1080p.");
         }
-        let pitch = mt
-            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-            .map(|p| p as i32)
-            .unwrap_or(-((w * 4) as i32));
-        let stride = pitch.unsigned_abs();
-        if stride < w * 4 || stride % 4 != 0 || u64::from(stride) * u64::from(h) > LIMIT as u64 {
-            return Err(DECODE);
-        }
+        let stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w);
+        let bt709 = match mt.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or_default() {
+            1 => true,
+            2 => false,
+            _ => h >= 720,
+        };
+        let full = mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or_default()
+            == MFNominalRange_0_255.0 as u32;
         Ok(Self {
             w,
             h,
             stride,
-            bottom_up: pitch < 0,
+            matrix: crate::pixels::Matrix::new(bt709, full),
         })
     }
 }
@@ -317,22 +309,15 @@ fn run(worker: &Worker, input: Input, max_height: u64, volume: u8) -> Outcome<()
     }
     let _media = Media::init()?;
     unsafe {
-        let mut video = reader(&url, true).map_err(|_| BAD_MEDIA)?;
+        let video = reader(&url).map_err(|_| BAD_MEDIA)?;
         let native = video.GetNativeMediaType(VIDEO, 0).map_err(|_| BAD_MEDIA)?;
         if let Ok(wh) = native.GetUINT64(&MF_MT_FRAME_SIZE) {
             if (wh >> 32) * (wh & 0xffff_ffff) > 1920 * 1080 {
                 return Err("Выбери видео с разрешением до 1080p.");
             }
         }
-        let output = match select(&video, VIDEO, &MFMediaType_Video, &MFVideoFormat_RGB32) {
-            Ok(t) => t,
-            Err(_) => {
-                drop(video);
-                video = reader(&url, false).map_err(|_| BAD_MEDIA)?;
-                select(&video, VIDEO, &MFMediaType_Video, &MFVideoFormat_RGB32)
-                    .map_err(|_| DECODE)?
-            }
-        };
+        let output =
+            select(&video, VIDEO, &MFMediaType_Video, &MFVideoFormat_NV12).map_err(|_| DECODE)?;
         let image = ImageLayout::read(&output)?;
         let duration = video
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
@@ -342,7 +327,7 @@ fn run(worker: &Worker, input: Input, max_height: u64, volume: u8) -> Outcome<()
             .max(0) as u64
             / 10000;
         let separate = extra
-            .map(|u| reader(&HSTRING::from(u), true))
+            .map(|u| reader(&HSTRING::from(u)))
             .transpose()
             .map_err(|_| BAD_MEDIA)?;
         let audio = separate.as_ref().unwrap_or(&video);
@@ -451,10 +436,6 @@ impl Pipeline<'_> {
                 if v.ms + 40 < start {
                     continue;
                 }
-                let expected = (self.image.stride * self.image.h) as usize;
-                if v.data.len() < expected {
-                    return Err(DECODE);
-                }
                 while !audio_end && audio_until <= v.ms.saturating_add(100) {
                     if self.worker.stopped() {
                         return Ok(());
@@ -472,6 +453,20 @@ impl Pipeline<'_> {
                         snd.push(a.data, self.volume);
                     }
                 }
+                let (w, h) = (self.image.w as usize, self.image.h as usize);
+                // IMFMediaBuffer::Lock can expose a contiguous copy even when
+                // the negotiated native format has padded scan lines.
+                let pitch = if v.data.len() == w * h * 3 / 2 {
+                    w
+                } else {
+                    self.image.stride as usize
+                };
+                let pixels = self
+                    .image
+                    .matrix
+                    .convert(&v.data, w, h, pitch)
+                    .ok_or(DECODE)?;
+                drop(v.data);
                 let base = clock.get_or_insert_with(Instant::now);
                 let due =
                     Duration::from_millis(v.ms.saturating_sub(start).min(60 * 60 * 24 * 1000));
@@ -523,11 +518,11 @@ impl Pipeline<'_> {
                 }
                 self.frames += 1;
                 self.worker.frame(Frame {
-                    pixels: v.data,
+                    pixels,
                     w: self.image.w,
                     h: self.image.h,
-                    stride: self.image.stride,
-                    bottom_up: self.image.bottom_up,
+                    stride: self.image.w * 4,
+
                     ms: v.ms,
                 });
             }

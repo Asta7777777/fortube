@@ -1,96 +1,93 @@
 <p align="center">
-  <img src="docs/cover.svg" width="100%" alt="ForTube for Windows x64. Watch YouTube. Get ready for Fortnite.">
+  <img src="docs/cover.svg" width="100%" alt="ForTube 3 beta. Native video playback and game preparation in one window.">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Asta7777777/fortube/releases/latest/download/ForTube.exe"><strong>Download ForTube.exe</strong></a>
+  <a href="https://github.com/Asta7777777/fortube/releases/download/v3.0.0-beta.1/ForTube.exe"><strong>Download ForTube 3 beta for Windows x64</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Asta7777777/fortube/releases/latest">Release notes &amp; checksum</a>
+  <a href="https://github.com/Asta7777777/fortube/releases/tag/v3.0.0-beta.1">Release and checksum</a>
   &nbsp; · &nbsp;
   <a href="#memory">Memory</a>
   &nbsp; · &nbsp;
   <a href="#build">Build</a>
 </p>
 
-# One window for videos and game prep
+# ForTube 3
 
-Paste a YouTube link, open your subscriptions or check which apps are using memory before a match. ForTube watches for Fortnite, shows a list of background apps and waits for your choice. Its start screen, process list and tray watcher run without loading a web renderer.
+A small Windows video player and a process review for Fortnite. Paste a link, search for a public video or open an MP4 file. Switch to the second tab to see what else is using RAM, CPU or GPU time.
+
+**Version 3 has no Chromium, WebView2, Electron, external player or browser fallback.** Rust handles public YouTube requests, track selection, frame timing, NV12 color conversion, seeking, audio buffering and the native interface. Windows Media Foundation reads media and supplies the decoders. You do not need Rust installed to run the EXE.
+
+> [!IMPORTANT]
+> **YouTube playback is experimental.** The player can use a public video only when the page supplies a compatible, directly usable stream. A search result does not guarantee playback. Google sign-in, subscriptions, restricted videos, protected streams and live broadcasts are unavailable. ForTube leaves signed URLs unchanged and stops if the site asks for verification. The page format can change.
 
 <table>
 <tr>
-<td width="50%"><a href="docs/start.png"><img alt="ForTube video tab with search, subscriptions and player mode" src="docs/start.png"></a></td>
-<td width="50%"><a href="docs/preview.png"><img alt="ForTube process review with three example selections" src="docs/preview.png"></a></td>
+<td width="50%"><a href="docs/start.png"><img alt="Native search and video controls" src="docs/start.png"></a></td>
+<td width="50%"><a href="docs/preview.png"><img alt="A sample process review" src="docs/preview.png"></a></td>
 </tr>
 <tr>
-<td><strong>Video</strong> · Paste a link to go straight to the player.</td>
-<td><strong>Processes</strong> · Sort by memory, CPU or GPU usage.</td>
+<td><strong>Video</strong> · Choose a link, file or search query.</td>
+<td><strong>Processes</strong> · Review first, then close only selected apps.</td>
 </tr>
 </table>
 
-<sub>The Windows UI is in Russian. These previews use sample readings and selections. Real reviews start with every row unchecked.</sub>
+<sub>The interface is in Russian. The previews use sample values. All checkboxes start clear in a real review.</sub>
 
 ## Start here
 
-1. Download **ForTube.exe** to a folder you want to keep. Open it normally on Windows 10 or 11 x64.
-2. Paste a video link and press **Enter**. A search opens YouTube results. The first tab also has shortcuts to Home and Subscriptions.
-3. Choose the **second tab** to review apps at any time. Launching Fortnite while ForTube is running brings up that same tab.
-4. Save any work, check the apps you want to stop and click the bright button at the bottom right. Choose **Skip** to leave them all running.
+1. Exit any older ForTube tray instance. Save **ForTube.exe** from the **v3 beta** release and launch it normally. Use Windows 10 or 11 x64 with Media Foundation and the standard H.264 and AAC codecs.
+2. Paste a YouTube watch link, Shorts link, direct HTTPS MP4 URL or search term and press **Enter**. The first row opens a local video. The second shows this session's recent YouTube videos.
+3. Choose **Economy** for up to 360p or **Balanced** for up to 720p. These limits apply to YouTube streams with AVC video and AAC audio at up to 30 fps. Switching limits reloads a playing YouTube video near the current position. Local files and direct MP4 links play at their original resolution, up to 1080p.
+4. Switch to **Processes** to review apps. Closing the window stops playback and keeps the optional watcher in the tray. Choose **Exit** in the **•••** menu to quit.
 
-Use **•••** to pin the window, change game detection or opt into Windows startup. Closing the window unloads the player and leaves the watcher in the tray when available. Choose **Exit** in the menu to quit.
-
-### Watching a video
-
-| Mode | What opens |
+| Action | Control |
 | --- | --- |
-| Video only · default | The official embedded player, without the watch page feed or comments. Direct links support timestamps, Shorts and live video IDs. |
-| Full YouTube | The regular watch page, useful for comments, playlists and videos that disallow embedding. Toggle the mode beside the search field. |
-| Unloaded | The native start screen. The far-right button beside the mode switch closes the player. Recent links stay in memory until you quit. |
-
-**No installed Chrome or Edge browser required.** Video uses [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If it is missing, install it with the WinGet button or from Microsoft. Process review still works.
-
-**Account access.** Open YouTube Home and use YouTube's own sign-in button. ForTube needs no API key or developer console setup. Google [can reject embedded sign-in](https://support.google.com/accounts/answer/7675428?hl=en). In that case account-only features are unavailable. ForTube does not import cookies from other browsers, collect passwords or bypass provider checks.
+| Pause or resume | Click the video or press Space |
+| Jump 10 seconds | Left or right arrow |
+| Seek | Click the timeline |
+| Volume | Up, down or mouse wheel |
+| Mute | M |
+| Maximize or restore | F |
+| Return to results or home | Esc or the back arrow |
+| Refresh process measurements | F5 |
 
 ## Memory
 
-Rust and Win32 handle the interface. One on-demand WebView2 controller hosts YouTube and requests the lower memory target when available. Video still needs a Chromium renderer and a decoder.
+A single pending video frame feeds the UI. The narrow audio queue has a limit of 32 PCM blocks. The header shows the current working set and the highest sample observed during this video. On a slow display, a newer frame can replace a pending one.
 
-| Windows check | Observed memory | What was counted |
-| --- | ---: | --- |
-| Native start screen | 13.7 MiB | Release executable working set four seconds after launch. No browser child process. |
-| YouTube Home | 505 MiB | WebView2 processes in the same run, sampled six seconds after startup. |
-| Continuous video playback | Unverified | YouTube requested an account check on the hosted runner. |
+The target is **50–100 MiB while playing**. The Windows build measures local and HTTPS playback separately using the same H.264 and AAC test pattern. The process working set includes resident shared pages. Results depend on the input, network buffering and Windows codecs.
 
-**The 50–100 MiB target for active playback remains unverified.** If the embedded player requests sign-in, switch to Full YouTube and try the official sign-in button. Some accounts or networks may still be unable to play videos.
+Public YouTube search returned results in testing. YouTube asked for account verification on the hosted runner, so continuous playback from YouTube and its working set remain unverified.
 
 <details>
-<summary>How these figures were measured</summary>
+<summary>How to reproduce the benchmark</summary>
 
-[This Windows Server 2022 run](https://github.com/Asta7777777/fortube/actions/runs/52354085072) opened the release EXE separately from the video test. The test host used an additional 24–25 MiB. The embedded player loaded a sign-in challenge using 359 MiB of WebView2 memory. That reading covers the challenge page only. The meter uses private working sets when available and falls back to working sets, which can count shared pages more than once. Actual memory use and frame rates vary by video, hardware and runtime version.
+Use the [12-second test pattern](tests/clock.mp4) with H.264 video at 1280 × 720, 30 fps, and silent stereo AAC. Save it next to the executable as `clock.mp4` and run `ForTube.exe --measure` with no other ForTube instance open.
+
+The [Windows workflow](.github/workflows/windows.yml) samples the release process working set after the first second, reports the process peak separately and checks for browser children. A passing run requires at least 350 decoded frames, 500 audio packets, 200 paint passes and a frame later than 11 seconds. The check covers decoding and presentation. It does not measure audible sound quality, GPU memory, Fortnite FPS or a prolonged stream.
 
 </details>
-
-**Compare on your PC.** Play the same video at the same resolution for a minute in each mode. Check both memory counters in the header. Switching tabs keeps the player alive. **Unload** closes it.
 
 ## Before a match
 
-- ForTube checks for Fortnite every two seconds. Three detections trigger a single review. Six misses reset the watcher. Detection never starts playback or stops apps.
-- The [catalog](src/catalog.rs) groups **129 executable names into 78 applications**, including Medal, Chrome, Epic Games Launcher, Wallpaper Engine, Discord and Spotify. Each snapshot samples CPU and GPU activity. Click a column heading to sort, scroll for more, or press **F5** for a fresh snapshot and selection.
-- An em dash means a counter was unavailable. GPU usage is the busiest reported GPU engine for the app. The selected memory total is an estimate. Shared pages, caches and apps that restart can change the amount actually recovered.
-- Only a confirmed selection requests administrator access. The helper rechecks owner, session, group, PID and start time. Restarted processes require another review.
+- The watcher checks for Fortnite every two seconds. Three detections trigger one review. Six misses reset it. Detection never starts a video or closes an app.
+- The [catalog](src/catalog.rs) covers **78 apps and 129 executable names**, including Chrome, Medal, Epic Games Launcher, Discord, Spotify and Wallpaper Engine. Click a heading to sort. A dash means no usable measurement was available.
+- Select an app to include its listed processes. The selected RAM total is an estimate. Shared pages, caches and restarted apps affect the actual recovery.
+- Only a confirmed selection requests elevation. The helper rechecks owner, session, executable group, PID and start time. A restarted process needs a new review.
 
 > [!WARNING]
-> Force-closing an app can lose unsaved work, recordings, downloads and browser sessions. Leave the Epic launcher running while it is launching or updating the game. ForTube does not modify Fortnite, anti-cheat, drivers or GPU clock settings.
+> Force-closing apps can lose unsaved work, recordings and downloads. Leave Epic running while it launches or updates the game. ForTube does not change drivers, game files, anti-cheat or clock settings.
 
-<details>
-<summary><strong>Profile, privacy and removal</strong></summary>
+## Privacy and removal
 
-ForTube has no analytics or account server. YouTube, Google and WebView2 make their own network requests. The dedicated WebView2 profile is stored in `%LOCALAPPDATA%\ForTube\WebProfile`. To clear the local session, exit ForTube from the tray and remove that folder. The optional startup switch adds a per-user Windows Run entry pointing to this executable with `--watch`. Turn it off before moving or deleting the file.
+Search terms and video IDs go to YouTube. Media requests go to the corresponding media host. ForTube has no analytics service. The recent list lives in memory and expires on exit. Version 3 neither reads nor migrates the old browser profile.
 
-</details>
+Windows startup is off by default. The tray option creates a per-user Windows Run entry with `--watch`. Disable it before moving or deleting the executable.
 
 ## Build
 
-Use stable Rust for `x86_64-pc-windows-msvc`, Visual Studio Build Tools with the C++ toolchain, and a Windows SDK. The Microsoft linker and resource compiler package the executable. Source code for the application and its tests is Rust.
+Use stable Rust for `x86_64-pc-windows-msvc`, Visual Studio Build Tools and a Windows SDK. The Microsoft linker and resource compiler package the executable. Application code and tests are written in Rust.
 
 ```powershell
 cargo fmt --check
@@ -101,10 +98,10 @@ cargo build --release --locked
 
 | Command | Startup behavior |
 | --- | --- |
-| `ForTube.exe` | Open the video tab without loading WebView2 |
-| `ForTube.exe --review` | Open the process list |
-| `ForTube.exe --watch` | Start in the tray |
+| `ForTube.exe` | Open Video |
+| `ForTube.exe --review` | Review running applications |
+| `ForTube.exe --watch` | Wait in the tray |
 
-The [Windows workflow](.github/workflows/windows.yml) builds the executable, runs the native tests, captures both panels and checks for browser processes at startup. Each new version with matching release notes ships with a SHA-256 checksum. Verify a download with `Get-FileHash .\ForTube.exe -Algorithm SHA256` and compare it with `SHA256SUMS.txt` from the same release.
+The EXE is unsigned. Compare `Get-FileHash .\ForTube.exe -Algorithm SHA256` with `SHA256SUMS.txt` from the same release. The workflow downloads both assets after publication and checks the executable against the tested binary.
 
 <sub>ForTube is an independent utility. YouTube, Google, Fortnite, Epic Games and other names belong to their respective owners.</sub>
