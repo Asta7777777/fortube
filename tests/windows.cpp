@@ -1,5 +1,6 @@
 #include "../src/draw.hpp"
 #include "../src/player.hpp"
+#include "browser.hpp"
 #include <iostream>
 using namespace ft;
 #define REQUIRE(c)                                                                                           \
@@ -78,6 +79,9 @@ int wmain(int argc, wchar_t **argv) {
     REQUIRE(TerminateProcess(wh, 0));
     WaitForSingleObject(wh, 2000);
     WaitForSingleObject(nh, 2000);
+    if (GetEnvironmentVariableW(L"FORTUBE_TEST_BROWSER", nullptr, 0)) {
+        REQUIRE(browserSmoke(tmp));
+    }
     std::error_code ec;
     fs::remove_all(tmp, ec);
     auto page = samplePage();

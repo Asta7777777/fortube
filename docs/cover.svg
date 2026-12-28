@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="340" viewBox="0 0 1320 340" role="img" aria-labelledby="name">
+  <title id="name">ForTube. YouTube и подготовка к матчу в Fortnite</title>
+  <rect width="1320" height="340" fill="#141521"/>
+  <path fill="#5040d9" d="M845 0H1320V340H685Z"/>
+  <path fill="#6453ee" d="M900 0H946L786 340H740ZM978 0H1024L864 340H818ZM1056 0H1102L942 340H896Z"/>
+  <path d="M1026 52 1234 170 1026 288Z" fill="#dffe54"/>
+  <path d="M962 104 1079 170 962 236Z" fill="#141521"/>
+  <path d="M1190 0H1320V20H1180ZM1226 316H1320V340H1215Z" fill="#9487ff"/>
+  <g font-family="Segoe UI,Arial,Liberation Sans,sans-serif">
+    <text x="66" y="61" fill="#aeafbd" font-size="18" font-weight="600" letter-spacing="3.1">WINDOWS  /  x64</text>
+    <g transform="translate(49 61) scale(2.85)">
+      <path fill="#dffe54" d="M7 51 18 13H57L53 24H29L28 28H45L42 38H25L21 51Z"/>
+      <path fill="#fff" d="M38 40V55L52 47.5Z"/>
+    </g>
+    <text x="222" y="205" font-size="132" font-weight="700" fill="#fafaf7" letter-spacing="-6">ForTube</text>
+    <text x="67" y="286" font-size="30" fill="#ebeafc" font-weight="400">YouTube и подготовка к матчу в Fortnite</text>
+  </g>
+</svg>
