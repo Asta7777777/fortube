@@ -1,0 +1,953 @@
+//! Single top-level window, one EDIT child and an optional video controller.
+//! The watcher has no direct path to process termination.
+use crate::{
+    engine::{self, Snapshot, Target, Watch},
+    monitor::{self, wide},
+    paint::{self, Action, View},
+    player::{self, Player},
+};
+use std::{
+    cell::RefCell,
+    hash::{BuildHasher, Hasher, RandomState},
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+use windows_sys::{
+    w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Com::*, LibraryLoader::*, Registry::*},
+        UI::{
+            Controls::{EM_LIMITTEXT, EM_SETCUEBANNER},
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+};
+const TRAY: u32 = WM_APP + 10;
+const OPEN: u32 = WM_APP + 11;
+const QUIT: u32 = WM_APP + 12;
+const REFRESH: u32 = WM_APP + 13;
+const RUNKEY: *const u16 = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const NAME: *const u16 = w!("ForTube");
+thread_local! {
+    static APP:RefCell<Option<App>>=const{RefCell::new(None)};
+    static APPROVED:RefCell<(isize,Vec<Target>)>=const{RefCell::new((0,vec![]))};
+}
+fn read_approved(index: usize, ticket: isize) -> isize {
+    APPROVED.with_borrow(|(key, plan)| {
+        if ticket == 0 || *key != ticket {
+            return 0;
+        }
+        if index == 0 {
+            return plan.len() as isize;
+        }
+        let Some(t) = plan.get((index - 1) / 2) else {
+            return 0;
+        };
+        if index % 2 == 1 {
+            ((t.group << 32) | t.pid as usize) as isize
+        } else {
+            t.born as isize
+        }
+    })
+}
+unsafe fn startup() -> bool {
+    let mut size = 0;
+    RegGetValueW(
+        HKEY_CURRENT_USER,
+        RUNKEY,
+        NAME,
+        RRF_RT_REG_SZ,
+        null_mut(),
+        null_mut(),
+        &mut size,
+    ) == 0
+}
+unsafe fn toggle_startup() -> bool {
+    if startup() {
+        return RegDeleteKeyValueW(HKEY_CURRENT_USER, RUNKEY, NAME) == 0;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let cmd = wide(&format!("\"{}\" --watch", exe.display()));
+    RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        RUNKEY,
+        NAME,
+        REG_SZ,
+        cmd.as_ptr().cast(),
+        (cmd.len() * 2) as u32,
+    ) == 0
+}
+unsafe fn with_icon(hwnd: HWND, icon: HICON, op: u32) -> bool {
+    let mut data: NOTIFYICONDATAW = zeroed();
+    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = 1;
+    data.hIcon = icon;
+    data.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE;
+    data.uCallbackMessage = TRAY;
+    let tip = wide("ForTube");
+    data.szTip[..tip.len()].copy_from_slice(&tip);
+    Shell_NotifyIconW(op, &data) != 0
+}
+struct App {
+    hwnd: HWND,
+    edit: HWND,
+    font: HFONT,
+    icon: HICON,
+    tray: bool,
+    restart: u32,
+    dpi: i32,
+    width: i32,
+    height: i32,
+    v: View,
+    map: paint::Map,
+    press: Option<Action>,
+    game: Watch,
+    scan: Option<Receiver<Snapshot>>,
+    helper: Option<monitor::Owned>,
+    player: Option<Player>,
+    pending: Option<Receiver<Player>>,
+    next: String,
+}
+impl App {
+    unsafe fn init(hwnd: HWND, icon: HICON) -> Self {
+        let edit = CreateWindowExW(
+            0,
+            w!("EDIT"),
+            null(),
+            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        SendMessageW(edit, EM_LIMITTEXT, 2048, 0);
+        SendMessageW(
+            edit,
+            EM_SETCUEBANNER,
+            1,
+            w!("Ссылка YouTube или запрос") as isize,
+        );
+        let tray = with_icon(hwnd, icon, NIM_ADD);
+        let mut a = App {
+            hwnd,
+            edit,
+            font: null_mut(),
+            icon,
+            tray,
+            restart: RegisterWindowMessageW(w!("TaskbarCreated")),
+            dpi: 96,
+            width: 0,
+            height: 0,
+            v: View {
+                watching: true,
+                native: monitor::my_ram(),
+                ..Default::default()
+            },
+            map: vec![],
+            press: None,
+            game: Watch::default(),
+            scan: None,
+            helper: None,
+            player: None,
+            pending: None,
+            next: String::new(),
+        };
+        a.layout();
+        SetTimer(hwnd, 1, 2000, None);
+        a
+    }
+    fn redraw(&self) {
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+    unsafe fn layout(&mut self) {
+        let mut r = RECT::default();
+        GetClientRect(self.hwnd, &mut r);
+        if r.right <= 0 || r.bottom <= 0 {
+            return;
+        }
+        self.dpi = (GetDpiForWindow(self.hwnd) as i32)
+            .max(96)
+            .min((r.right * 96 / 754).max(72))
+            .min((r.bottom * 96 / 574).max(72));
+        self.width = r.right;
+        self.height = r.bottom;
+        let dpi = self.dpi;
+        let active = self.v.active;
+        let (x, y, w, h) = paint::edit(paint::logical(self.width, dpi), active);
+        let s = |n| paint::scale(n, dpi);
+        let font = CreateFontW(
+            -s(if active { 16 } else { 18 }),
+            0,
+            0,
+            0,
+            450,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            ANTIALIASED_QUALITY as u32,
+            0,
+            w!("Segoe UI"),
+        );
+        SendMessageW(self.edit, WM_SETFONT, font as usize, 1);
+        if !self.font.is_null() {
+            DeleteObject(self.font);
+        }
+        self.font = font;
+        SetWindowPos(
+            self.edit,
+            HWND_TOP,
+            s(x),
+            s(y),
+            s(w),
+            s(h),
+            SWP_NOACTIVATE
+                | if self.v.tasks {
+                    SWP_HIDEWINDOW
+                } else {
+                    SWP_SHOWWINDOW
+                },
+        );
+        if let Some(p) = &self.player {
+            p.layout(
+                s(paint::BAR),
+                r.right,
+                r.bottom,
+                !self.v.tasks && IsIconic(self.hwnd) == 0,
+            );
+        }
+        self.scroll(0);
+        self.v.hover = None;
+        self.press = None;
+        self.redraw();
+    }
+    fn scroll(&mut self, by: i32) {
+        let n = paint::rows(paint::logical(self.height, self.dpi));
+        let end = self.v.snap.rows.len().saturating_sub(n);
+        self.v.scroll = self.v.scroll.saturating_add_signed(by as isize).min(end);
+        self.redraw();
+    }
+    unsafe fn popup(&self) -> Option<Action> {
+        use Action::*;
+        let menu = CreatePopupMenu();
+        let v = &self.v;
+        let entries = [
+            (Video, "Видео", !v.tasks),
+            (Tasks, "Процессы", v.tasks),
+            (Unload, "Выгрузить плеер", false),
+            (Pin, "Поверх окон", v.pinned),
+            (Watch, "Следить за Fortnite", v.watching),
+            (Startup, "Запускать в трее с Windows", startup()),
+            (Exit, "Выйти из ForTube", false),
+        ];
+        for (i, (_, label, flag)) in entries.iter().enumerate() {
+            if i == 3 || i == 6 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            AppendMenuW(
+                menu,
+                MF_STRING | if *flag { MF_CHECKED } else { 0 },
+                i + 1,
+                wide(label).as_ptr(),
+            );
+        }
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(self.hwnd);
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
+        entries.get((selected - 1) as usize).map(|p| p.0)
+    }
+    unsafe fn timers(&self) {
+        if self.scan.is_some()
+            || self.helper.is_some()
+            || self.pending.is_some()
+            || self.player.is_some()
+        {
+            SetTimer(
+                self.hwnd,
+                2,
+                if self.pending.is_some() || self.scan.is_some() || self.helper.is_some() {
+                    110
+                } else {
+                    350
+                },
+                None,
+            );
+        } else {
+            KillTimer(self.hwnd, 2);
+        }
+    }
+    unsafe fn scan(&mut self) {
+        if self.scan.is_some() || self.v.busy {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        self.v.scan = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(monitor::sample());
+        });
+        self.timers();
+        self.redraw();
+    }
+    unsafe fn unload(&mut self) {
+        self.pending = None;
+        self.player = None;
+        self.next.clear();
+        self.v.engine.unload();
+        self.v.active = false;
+        self.v.loading = false;
+        self.v.runtime = None;
+        self.v.problem.clear();
+        self.v.missing = false;
+        self.layout();
+        self.timers();
+    }
+    unsafe fn navigate(&mut self, url: String) {
+        if !engine::allowed(&url) {
+            return;
+        }
+        self.v.problem.clear();
+        self.v.missing = false;
+        if let Some(p) = &self.player {
+            if !p.navigate(&url) {
+                self.unload();
+                self.v.problem = "Не удалось открыть ссылку. Попробуй полный режим.".into();
+            }
+        } else {
+            self.next = url;
+            if self.pending.is_none() {
+                self.pending = player::start(self.hwnd);
+            }
+            self.v.active = self.pending.is_some();
+            self.v.loading = self.v.active;
+            self.v.missing = !self.v.active;
+            self.layout();
+            self.timers();
+        }
+        self.redraw();
+    }
+    unsafe fn poll(&mut self) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(p) => {
+                    self.pending = None;
+                    self.player = Some(p);
+                    self.v.loading = false;
+                    self.layout();
+                    self.timers();
+                    let dest = std::mem::take(&mut self.next);
+                    self.navigate(dest);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.unload();
+                    self.v.missing = true;
+                    self.redraw();
+                }
+                _ => {}
+            }
+        }
+        if let Some(url) = self.player.as_ref().and_then(Player::source_change) {
+            if let Some(target) = self.v.engine.visit(&url) {
+                self.navigate(target);
+            }
+        }
+        if let Some(rx) = &self.scan {
+            match rx.try_recv() {
+                Ok(mut s) => {
+                    s.sort(self.v.sort);
+                    self.v.snap = s;
+                    self.v.scroll = 0;
+                    self.v.scan = false;
+                    self.scan = None;
+                    self.timers();
+                    self.redraw();
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.scan = None;
+                    self.v.scan = false;
+                    self.v.notice = "Не удалось прочитать процессы".into();
+                    self.timers();
+                    self.redraw();
+                }
+                _ => {}
+            }
+        }
+        if let Some(code) = self.helper.as_ref().and_then(monitor::finished) {
+            let n = APPROVED.replace((0, vec![])).1.len();
+            self.helper = None;
+            self.v.busy = false;
+            self.v.notice = if code == 0 || code as usize > n + 1 {
+                "Не удалось подтвердить список".into()
+            } else {
+                format!("Завершено процессов   {} из {n}", code - 1)
+            };
+            self.scan();
+        }
+    }
+    unsafe fn review(&mut self) {
+        if !self.v.tasks || self.v.scan || self.v.busy {
+            return;
+        }
+        let plan = self.v.snap.plan();
+        if plan.is_empty() || plan.len() > monitor::LIMIT {
+            return;
+        }
+        let ticket = RandomState::new().build_hasher().finish() as isize | 1;
+        APPROVED.replace((ticket, plan));
+        self.v.busy = true;
+        self.helper = monitor::request(self.hwnd, ticket);
+        if self.helper.is_none() {
+            APPROVED.replace((0, vec![]));
+            self.v.busy = false;
+            self.v.notice = "Запрос отменён или нет прав. Ничего не закрыто.".into();
+        }
+        self.timers();
+    }
+    unsafe fn show(&mut self, tasks: bool) {
+        if self.v.busy {
+            return;
+        }
+        self.v.tasks = tasks;
+        if tasks {
+            self.v.notice.clear();
+            self.scan();
+        }
+        ShowWindow(
+            self.hwnd,
+            if IsIconic(self.hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        self.layout();
+        SetForegroundWindow(self.hwnd);
+        if tasks {
+            SetFocus(self.hwnd);
+        } else if !self.v.active {
+            SetFocus(self.edit);
+        }
+    }
+    unsafe fn hide(&mut self) {
+        if self.v.busy {
+            return;
+        }
+        self.unload();
+        self.v.snap = Snapshot::default();
+        self.v.tasks = false;
+        if self.tray {
+            ShowWindow(self.hwnd, SW_HIDE);
+        } else {
+            PostMessageW(self.hwnd, QUIT, 0, 0);
+        }
+    }
+    unsafe fn action(&mut self, a: Action) {
+        use Action::*;
+        if self.v.busy {
+            return;
+        }
+        match a {
+            Menu => {
+                if let Some(action) = self.popup() {
+                    self.action(action)
+                }
+            }
+            Video => self.show(false),
+            Tasks => self.show(true),
+            Watch => self.v.watching = !self.v.watching,
+            Startup => {
+                if !toggle_startup() {
+                    MessageBoxW(
+                        self.hwnd,
+                        w!("Не удалось изменить автозапуск."),
+                        NAME,
+                        MB_ICONWARNING,
+                    );
+                }
+            }
+            Pin => {
+                self.v.pinned = !self.v.pinned;
+                SetWindowPos(
+                    self.hwnd,
+                    if self.v.pinned {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    },
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            Exit => {
+                PostMessageW(self.hwnd, QUIT, 0, 0);
+            }
+            Back => {
+                if let Some(url) = self.v.engine.previous() {
+                    self.navigate(url)
+                } else {
+                    self.unload()
+                }
+            }
+            Home => self.navigate(engine::HOME.into()),
+            Subs => self.navigate(engine::SUBS.into()),
+            Recent(i) => {
+                if let Some(c) = self.v.engine.recent.get(i) {
+                    self.navigate(c.url(!self.v.engine.full));
+                }
+            }
+            Search => {
+                let mut s = [0u16; 2050];
+                let len = GetWindowTextW(self.edit, s.as_mut_ptr(), 2050) as usize;
+                if let Some(url) =
+                    engine::resolve(&String::from_utf16_lossy(&s[..len]), !self.v.engine.full)
+                {
+                    self.navigate(url);
+                    SetWindowTextW(self.edit, w!(""));
+                    SetFocus(self.hwnd);
+                } else {
+                    if !self.v.active {
+                        self.v.problem = "Введи запрос или ссылку с YouTube".into();
+                    }
+                    SetFocus(self.edit);
+                }
+            }
+            Mode => {
+                self.v.engine.full = !self.v.engine.full;
+                if let Some(c) = engine::clip(&self.v.engine.current) {
+                    self.navigate(c.url(!self.v.engine.full));
+                }
+            }
+            Unload => self.unload(),
+            Install => {
+                let result = ShellExecuteW(
+                    self.hwnd,
+                    w!("open"),
+                    w!("https://developer.microsoft.com/microsoft-edge/webview2/"),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+                if (result as isize) <= 32 {
+                    MessageBoxW(self.hwnd,w!("Установи Microsoft Edge WebView2 Runtime через winget install -e --id Microsoft.EdgeWebView2Runtime"),NAME,MB_ICONINFORMATION);
+                }
+            }
+            All => {
+                if !self.v.scan {
+                    let on = !self.v.snap.rows.iter().all(|r| r.selected);
+                    for r in &mut self.v.snap.rows {
+                        r.selected = on;
+                    }
+                }
+            }
+            Row(i) => {
+                if !self.v.scan {
+                    if let Some(r) = self.v.snap.rows.get_mut(i) {
+                        r.selected = !r.selected;
+                    }
+                }
+            }
+            Sort(i) => {
+                self.v.sort = i;
+                self.v.snap.sort(i);
+                self.v.scroll = 0;
+            }
+            Rescan => {
+                self.v.notice.clear();
+                self.scan();
+            }
+            Prev => self.scroll(-1),
+            Next => self.scroll(1),
+            Stop => self.review(),
+            Skip => {
+                if self.v.active || !self.v.game {
+                    self.show(false)
+                } else {
+                    self.hide()
+                }
+            }
+        }
+        if matches!(a, All | Row(_)) {
+            self.v.notice = if self
+                .v
+                .snap
+                .rows
+                .iter()
+                .any(|r| r.selected && crate::catalog::APPS[r.group].0 == "Epic Games Launcher")
+            {
+                "Закрытие Epic может прервать загрузку или запуск игры.".into()
+            } else {
+                String::new()
+            };
+        }
+        self.redraw();
+    }
+    fn at(&self, l: LPARAM) -> Option<Action> {
+        let x = l as i16 as i32;
+        let y = (l >> 16) as i16 as i32;
+        self.map
+            .iter()
+            .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .map(|p| p.1)
+    }
+    unsafe fn message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let hwnd = self.hwnd;
+        match msg {
+            WM_SIZE => {
+                if wp == SIZE_MINIMIZED as usize {
+                    if let Some(p) = &self.player {
+                        p.layout(
+                            paint::scale(paint::BAR, self.dpi),
+                            self.width,
+                            self.height,
+                            false,
+                        )
+                    }
+                } else {
+                    self.layout()
+                }
+            }
+            WM_DPICHANGED => {
+                let r = *(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                self.layout();
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if !dc.is_null() {
+                    self.map = paint::paint(dc, self.width, self.height, self.dpi, &self.v);
+                }
+                EndPaint(hwnd, &ps);
+            }
+            WM_ERASEBKGND => return Some(1),
+            WM_MOUSEMOVE => {
+                let hit = self.at(lp);
+                if hit != self.v.hover {
+                    self.v.hover = hit;
+                    self.redraw();
+                }
+                if hit.is_some() {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                }
+            }
+            WM_MOUSEWHEEL if self.v.tasks => {
+                self.scroll(if (wp >> 16) as i16 > 0 { -2 } else { 2 })
+            }
+            WM_LBUTTONDOWN => {
+                self.press = self.at(lp);
+            }
+            WM_LBUTTONUP => {
+                if let Some(action) = self.press.take() {
+                    if self.at(lp) == Some(action) {
+                        self.action(action);
+                    }
+                }
+            }
+            WM_TIMER if wp == 1 => {
+                if self.v.watching {
+                    self.v.game = monitor::game();
+                    if self.game.tick(self.v.game) {
+                        self.show(true);
+                    }
+                }
+                if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                    let native = monitor::my_ram();
+                    let runtime = self.player.as_ref().and_then(Player::ram);
+                    if self.v.native.div_ceil(1048576) != native.div_ceil(1048576)
+                        || self.v.runtime != runtime
+                    {
+                        self.v.native = native;
+                        self.v.runtime = runtime;
+                        self.redraw();
+                    }
+                }
+            }
+            WM_TIMER if wp == 2 => self.poll(),
+            WM_CLOSE => self.hide(),
+            TRAY => match lp as u32 {
+                WM_LBUTTONUP => self.show(false),
+                WM_RBUTTONUP => self.action(Action::Menu),
+                _ => {}
+            },
+            OPEN => self.show(wp == 1),
+            REFRESH => {
+                if self.v.tasks {
+                    self.action(Action::Rescan)
+                }
+            }
+            WM_KEYDOWN if wp == VK_ESCAPE as usize => {
+                if self.v.tasks {
+                    self.action(Action::Skip)
+                } else {
+                    self.hide()
+                }
+            }
+            WM_KEYDOWN if wp == VK_RETURN as usize && !self.v.tasks => self.action(Action::Search),
+            n if n == self.restart && n != 0 => {
+                self.tray = with_icon(hwnd, self.icon, NIM_ADD);
+                if !self.tray {
+                    self.show(false);
+                }
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            self.pending = None;
+            self.player = None;
+            with_icon(self.hwnd, self.icon, NIM_DELETE);
+            if !self.font.is_null() {
+                SendMessageW(self.edit, WM_SETFONT, 0, 0);
+                DeleteObject(self.font);
+            }
+        }
+    }
+}
+unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        monitor::REVIEW => return read_approved(wp, lp),
+        WM_GETMINMAXINFO => {
+            let min = &mut *(lp as *mut MINMAXINFO);
+            min.ptMinTrackSize = POINT { x: 770, y: 620 };
+            return 0;
+        }
+        QUIT => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        _ => {}
+    }
+    let reply = APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut()?.message(msg, wp, lp));
+    // Native controls and COM can send synchronous messages while a command runs.
+    if reply.is_none() && msg == WM_CLOSE {
+        return 0;
+    }
+    reply.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+}
+unsafe fn create() -> Option<App> {
+    let module = GetModuleHandleW(null());
+    let class = wide(monitor::CLASS);
+    let icon = LoadIconW(module, 1_usize as *const u16);
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd),
+        hInstance: module,
+        hIcon: icon,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: class.as_ptr(),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let dpi = GetDpiForSystem() as i32;
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: paint::scale(860, dpi),
+        bottom: paint::scale(652, dpi),
+    };
+    AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi as u32);
+    let work = unsafe {
+        let mut rect = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0);
+        rect
+    };
+    let (x, y) = (work.right - work.left, work.bottom - work.top);
+    let (w, h) = (
+        (r.right - r.left).min(x - 14).max(770),
+        (r.bottom - r.top).min(y - 14).max(620),
+    );
+    let hwnd = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        NAME,
+        style,
+        work.left + (x - w) / 2,
+        work.top + (y - h) / 2,
+        w,
+        h,
+        null_mut(),
+        null_mut(),
+        module,
+        null(),
+    );
+    if hwnd.is_null() {
+        return None;
+    }
+    Some(App::init(hwnd, icon))
+}
+pub fn run() {
+    unsafe {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|s| s == "--confirmed") {
+            let hwnd = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0) as HWND;
+            let key = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            std::process::exit(monitor::helper(hwnd, key));
+        }
+        let watch = args.iter().any(|s| s == "--watch");
+        let tasks = args.iter().any(|s| s == "--review");
+        let existing = FindWindowW(wide(monitor::CLASS).as_ptr(), NAME);
+        if !existing.is_null() {
+            if !watch {
+                PostMessageW(existing, OPEN, tasks as usize, 0);
+            }
+            return;
+        }
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return;
+        }
+        if let Some(app) = create() {
+            let hwnd = app.hwnd;
+            let edit = app.edit;
+            let tray = app.tray;
+            APP.replace(Some(app));
+            if !watch || !tray {
+                PostMessageW(hwnd, OPEN, tasks as usize, 0);
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.message == WM_KEYDOWN {
+                    if msg.hwnd == edit && msg.wParam == VK_RETURN as usize {
+                        SendMessageW(hwnd, WM_KEYDOWN, msg.wParam, 0);
+                        continue;
+                    }
+                    if msg.wParam == VK_F5 as usize {
+                        PostMessageW(hwnd, REFRESH, 0, 0);
+                    }
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            APP.replace(None);
+            DestroyWindow(hwnd);
+        }
+        CoUninitialize();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        thread::sleep,
+        time::{Duration, Instant},
+    };
+    unsafe fn wait(until: impl Fn() -> bool) {
+        let start = Instant::now();
+        let mut msg = MSG::default();
+        while !until() && start.elapsed() < Duration::from_secs(22) {
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            sleep(Duration::from_millis(12));
+        }
+        assert!(until(), "UI transition timeout");
+    }
+    #[test]
+    fn one_window_lifecycle() {
+        unsafe {
+            assert!(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0);
+            let app = create().unwrap();
+            let hwnd = app.hwnd;
+            assert!(!app.edit.is_null());
+            APP.replace(Some(app));
+            SendMessageW(hwnd, OPEN, 0, 0);
+            wait(|| APP.with_borrow(|a| !a.as_ref().unwrap().map.is_empty()));
+            APP.with_borrow(|a| {
+                let a = a.as_ref().unwrap();
+                assert!(a.player.is_none() && a.pending.is_none());
+                println!("NATIVE_START bytes={}", monitor::my_ram());
+            });
+            SendMessageW(hwnd, OPEN, 1, 0);
+            wait(|| APP.with_borrow(|a| !a.as_ref().unwrap().v.scan));
+            APP.with_borrow(|a| {
+                let a = a.as_ref().unwrap();
+                assert!(a.v.tasks && a.v.snap.plan().is_empty());
+                assert_eq!(a.hwnd, hwnd);
+            });
+            assert_eq!(read_approved(0, 1234), 0);
+            assert!(APPROVED.with_borrow(|a| a.1.is_empty()));
+            if std::env::var_os("FORTUBE_VIDEO_CHECK").is_some() {
+                SendMessageW(hwnd, OPEN, 0, 0);
+                APP.with_borrow_mut(|a| a.as_mut().unwrap().navigate(engine::HOME.into()));
+                wait(|| APP.with_borrow(|a| !a.as_ref().unwrap().v.loading));
+                APP.with_borrow(|a| {
+                    assert!(
+                        a.as_ref().unwrap().player.is_some(),
+                        "WebView2 controller could not start"
+                    )
+                });
+                wait(|| APP.with_borrow(|a| a.as_ref().unwrap().v.runtime.is_some()));
+                let loaded = Instant::now();
+                wait(|| loaded.elapsed() > Duration::from_secs(6));
+                APP.with_borrow_mut(|a| {
+                    let a = a.as_mut().unwrap();
+                    println!(
+                        "HOME_VIEW native={} player={:?} youtube_origin={}",
+                        monitor::my_ram(),
+                        a.player.as_ref().unwrap().ram(),
+                        a.v.engine.current.starts_with(engine::HOME)
+                    );
+                    a.action(Action::Tasks);
+                    assert!(a.v.tasks && a.player.is_some());
+                    a.action(Action::Video);
+                    a.action(Action::Unload);
+                    assert!(!a.v.active && a.player.is_none() && a.pending.is_none());
+                });
+            }
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            APP.replace(None);
+            DestroyWindow(hwnd);
+            CoUninitialize();
+        }
+    }
+}
