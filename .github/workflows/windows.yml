@@ -1,0 +1,67 @@
+name: ForTube for Windows
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'assets/**', 'tests/**', 'build.ps1', 'VERSION']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build, run native checks and capture the review window
+        shell: pwsh
+        run: ./build.ps1 -Test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ForTube-windows-x64
+          path: |
+            out/ForTube.exe
+            out/SHA256SUMS.txt
+            out/preview.png
+            out/checks.txt
+          if-no-files-found: error
+          retention-days: 10
+
+  publish:
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ForTube-windows-x64
+          path: out
+      - name: Publish new versions only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version has already shipped. Keeping existing assets."
+            exit 0
+          fi
+          (cd out && sha256sum --check SHA256SUMS.txt)
+          gh release create "v$version" out/ForTube.exe out/SHA256SUMS.txt out/preview.png \
+            --target "$GITHUB_SHA" --title "ForTube $version · Windows x64" \
+            --notes-file "docs/releases/$version.md" --latest

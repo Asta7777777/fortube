@@ -1,0 +1,9 @@
+/out/
+/build/
+*.obj
+*.res
+*.pdb
+*.ilk
+.vs/
+.vscode/
+.DS_Store
