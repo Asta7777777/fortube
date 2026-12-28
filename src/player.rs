@@ -1,307 +1,529 @@
-//! One lazily created WebView2 controller. All COM references stay on the UI
-//! apartment. Dropping the receiver also cancels a late initialization.
-use crate::{engine, monitor};
-use std::sync::mpsc::{self, Receiver};
-use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows_core::{w, Interface, Result, HSTRING, PCWSTR, PWSTR};
-use windows_sys::Win32::Foundation::HWND as RawWindow;
+//! Rust playback loop over Windows codec APIs. Only a single pending frame
+//! crosses the worker/UI boundary. A slow compositor never grows a FIFO.
+use crate::{
+    sound::Output,
+    youtube::{self, Input, Item, Outcome},
+};
+use std::{
+    ptr::null_mut,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use windows::{
+    core::{GUID, HSTRING},
+    Win32::{
+        Media::MediaFoundation::*,
+        System::Com::{
+            CoInitializeEx, CoUninitialize,
+            StructuredStorage::{PropVariantToInt64, PROPVARIANT},
+            COINIT_MULTITHREADED,
+        },
+    },
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{PostMessageW, WM_APP},
+};
 
-// WebView2 serves this document from memory. It gives the official IFrame
-// player a real embedding context. The virtual host is our manifest App ID.
-// No HTTP listener, user data, script injection or files on disk.
-const ORIGIN: &str = "https://io.github.asta7777777.fortube";
-const EMBEDS: &str = "https://www.youtube.com/embed/";
-fn frame_url(url: &str) -> String {
-    match url.strip_prefix(EMBEDS) {
-        Some(rest) => format!("{ORIGIN}/embed/{rest}"),
-        None => url.to_owned(),
-    }
+pub const WAKE: u32 = WM_APP + 28;
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+const BAD_MEDIA: &str = "Не удалось открыть поток. Нужен доступный MP4 с кодеком H.264.";
+const DECODE: &str = "Не удалось декодировать видео. Проверь кодеки Windows.";
+const READ: &str = "Поток прервался. Открой видео ещё раз.";
+const SEEK: &str = "Этот поток не поддерживает перемотку.";
+const LIMIT: usize = 1920 * 1088 * 4;
+static SESSION: Mutex<()> = Mutex::new(());
+pub enum Command {
+    Pause(bool),
+    Volume(u8),
+    Seek(u64),
+    Stop,
 }
-fn canonical(url: &str) -> String {
-    match url
-        .strip_prefix(ORIGIN)
-        .and_then(|s| s.strip_prefix("/embed/"))
-    {
-        Some(rest) => format!("{EMBEDS}{rest}"),
-        None => url.to_owned(),
-    }
+pub enum Event {
+    Results(Vec<Item>),
+    Open {
+        title: String,
+        item: Option<Item>,
+        width: u32,
+        height: u32,
+        duration: u64,
+        sound: bool,
+    },
+    End {
+        audio_packets: usize,
+        video_frames: usize,
+    },
+    Failed(&'static str),
 }
-fn frame_page(url: &str) -> Option<String> {
-    // Build the markup exclusively from a validated ID and bounded integer.
-    let safe = engine::clip(&canonical(url))?;
-    let embed = safe.url(true).replace('&', "&amp;");
-    Some(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<style>html,body,iframe{{margin:0;width:100%;height:100%;border:0;display:block;background:#101014;overflow:hidden}}</style></head>
-<body><iframe title="YouTube" src="{embed}&amp;origin={ORIGIN}" referrerpolicy="strict-origin-when-cross-origin"
-allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" allowfullscreen></iframe></body></html>"#
-    ))
+pub struct Frame {
+    pub pixels: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+    pub stride: u32,
+    pub bottom_up: bool,
+    pub ms: u64,
 }
-unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> Result<()> {
-    use windows::Win32::System::Com::IStream;
-    use windows_sys::Win32::UI::Shell::SHCreateMemStream;
-    let context = env.clone();
-    web.AddWebResourceRequestedFilter(
-        &HSTRING::from(format!("{ORIGIN}/*")),
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    )?;
-    let mut token = 0;
-    web.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move|_,args|{
-        let Some(args)=args else{return Ok(())};
-        let mut uri=PWSTR::null();args.Request()?.Uri(&mut uri)?;
-        let url=take_pwstr(uri);
-        let page=frame_page(&url).unwrap_or_default();
-        let response=if page.is_empty(){
-            context.CreateWebResourceResponse(None,404,w!("Not Found"),w!("Cache-Control: no-store"))?
-        }else{
-            let raw=SHCreateMemStream(page.as_ptr(),page.len() as u32);
-            if raw.is_null(){return Err(windows_core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))}
-            let data=IStream::from_raw(raw);
-            context.CreateWebResourceResponse(&data,200,w!("OK"),w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n"))?
-        };
-        args.SetResponse(&response)
-    })),&mut token)
-}
-#[cfg(test)]
-#[test]
-fn local_frame_only_emits_a_validated_link() {
-    let url = "https://www.youtube.com/embed/01a_bcDdE-2?start=54&autoplay=1";
-    assert_eq!(canonical(&frame_url(url)), url);
-    assert_eq!(
-        canonical("https://io.github.asta7777777.fortube.invalid/embed/01a_bcDdE-2"),
-        "https://io.github.asta7777777.fortube.invalid/embed/01a_bcDdE-2"
-    );
-    let page = frame_page(&frame_url(&format!("{url}&evil=<injected>"))).unwrap();
-    assert!(page.contains("start=54") && !page.contains("injected"));
-    assert!(frame_page("file:///bad").is_none());
-}
-
+type Slot = Arc<Mutex<Option<Frame>>>;
 pub struct Player {
-    env: ICoreWebView2Environment,
-    controller: ICoreWebView2Controller,
-    web: ICoreWebView2,
-    changes: Receiver<()>,
+    pub rx: Receiver<Event>,
+    tx: Sender<Command>,
+    slot: Slot,
+    cancel: Arc<AtomicBool>,
+}
+impl Player {
+    pub fn take(&self) -> Option<Frame> {
+        self.slot.lock().ok()?.take()
+    }
+    pub fn send(&self, c: Command) {
+        let _ = self.tx.send(c);
+    }
 }
 impl Drop for Player {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.send(Command::Stop)
+    }
+}
+struct Worker {
+    hwnd: usize,
+    tx: Sender<Event>,
+    rx: Receiver<Command>,
+    slot: Slot,
+    cancel: Arc<AtomicBool>,
+}
+impl Worker {
+    fn wake(&self) {
         unsafe {
-            let _ = self.controller.Close();
+            PostMessageW(self.hwnd as HWND, WAKE, 0, 0);
+        }
+    }
+    fn event(&self, x: Event) {
+        if self.tx.send(x).is_ok() {
+            self.wake()
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+    fn frame(&self, f: Frame) {
+        let should_wake = if let Ok(mut slot) = self.slot.lock() {
+            slot.replace(f).is_none()
+        } else {
+            false
+        };
+        if should_wake {
+            self.wake()
         }
     }
 }
-pub fn start(parent: RawWindow) -> Option<Receiver<Player>> {
-    #[cfg(test)]
-    let dir = std::env::temp_dir().join(format!("ForTube-player-test-{}", std::process::id()));
-    #[cfg(not(test))]
-    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("ForTube")
-        .join("WebProfile");
-    std::fs::create_dir_all(&dir).ok()?;
-    let (tx, rx) = mpsc::channel();
-    unsafe {
-        let complete =
-            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
-                result?;
-                if let Some(env) = env {
-                    let context = env.clone();
-                    let ready = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                        move |result, controller| {
-                            result?;
-                            if let Some(controller) = controller {
-                                controller.SetIsVisible(false)?;
-                                let p = Player::setup(context, controller)?;
-                                let _ = tx.send(p);
-                            }
-                            Ok(())
-                        },
-                    ));
-                    env.CreateCoreWebView2Controller(HWND(parent), &ready)?;
-                }
-                Ok(())
-            }));
-        CreateCoreWebView2EnvironmentWithOptions(
-            PCWSTR::null(),
-            &HSTRING::from(dir.as_os_str()),
-            None,
-            &complete,
-        )
-        .ok()?;
+pub fn start(hwnd: HWND, input: Input, max_height: u64, volume: u8) -> Player {
+    let (to_app, rx) = mpsc::channel();
+    let (tx, commands) = mpsc::channel();
+    let slot = Arc::new(Mutex::new(None));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = Worker {
+        hwnd: hwnd as usize,
+        tx: to_app,
+        rx: commands,
+        slot: slot.clone(),
+        cancel: cancel.clone(),
+    };
+    std::thread::spawn(move || {
+        let Ok(_active) = SESSION.lock() else { return };
+        if !worker.stopped() {
+            if let Err(e) = run(&worker, input, max_height, volume) {
+                worker.event(Event::Failed(e))
+            }
+        }
+    });
+    Player {
+        rx,
+        tx,
+        slot,
+        cancel,
     }
-    Some(rx)
 }
-impl Player {
-    unsafe fn setup(
-        env: ICoreWebView2Environment,
-        controller: ICoreWebView2Controller,
-    ) -> Result<Self> {
-        let web = controller.CoreWebView2()?;
-        frame_handler(&web, &env)?;
-        let settings = web.Settings()?;
-        settings.SetIsWebMessageEnabled(false)?;
-        settings.SetAreHostObjectsAllowed(false)?;
-        settings.SetIsStatusBarEnabled(false)?;
-        settings.SetAreDevToolsEnabled(false)?;
-        if let Ok(s) = settings.cast::<ICoreWebView2Settings4>() {
-            let _ = s.SetIsPasswordAutosaveEnabled(false);
-            let _ = s.SetIsGeneralAutofillEnabled(false);
+struct Media;
+impl Media {
+    fn init() -> Outcome<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .map_err(|_| DECODE)?;
+            if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+                CoUninitialize();
+                return Err(DECODE);
+            }
+            Ok(Media)
         }
-        if let Ok(v) = web.cast::<ICoreWebView2_19>() {
-            let _ = v.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+    }
+}
+impl Drop for Media {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
         }
-        let mut token = 0;
-        web.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(|_, args| {
-                if let Some(args) = args {
-                    let mut uri = PWSTR::null();
-                    args.Uri(&mut uri)?;
-                    let target = take_pwstr(uri);
-                    if target != "about:blank" && !engine::allowed(&canonical(&target)) {
-                        args.SetCancel(true)?;
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        web.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(|web, args| {
-                if let (Some(web), Some(args)) = (web, args) {
-                    args.SetHandled(true)?;
-                    let mut uri = PWSTR::null();
-                    args.Uri(&mut uri)?;
-                    let target = take_pwstr(uri);
-                    if engine::allowed(&target) {
-                        web.Navigate(&HSTRING::from(target))?;
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        let (tx, changes) = mpsc::channel();
-        web.add_SourceChanged(
-            &SourceChangedEventHandler::create(Box::new(move |_, _| {
-                let _ = tx.send(());
-                Ok(())
-            })),
-            &mut token,
-        )?;
+    }
+}
+unsafe fn reader(url: &HSTRING, advanced: bool) -> windows_core::Result<IMFSourceReader> {
+    let mut at = None;
+    MFCreateAttributes(&mut at, 3)?;
+    let attrs = at.unwrap();
+    attrs.SetUINT32(
+        if advanced {
+            &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING
+        } else {
+            &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING
+        },
+        1,
+    )?;
+    attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+    let r = MFCreateSourceReaderFromURL(url, &attrs)?;
+    r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    Ok(r)
+}
+unsafe fn select(
+    r: &IMFSourceReader,
+    id: u32,
+    major: &GUID,
+    sub: &GUID,
+) -> windows_core::Result<IMFMediaType> {
+    let t = MFCreateMediaType()?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, major)?;
+    t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+    r.SetStreamSelection(id, true)?;
+    r.SetCurrentMediaType(id, None, &t)?;
+    r.GetCurrentMediaType(id)
+}
+struct ImageLayout {
+    w: u32,
+    h: u32,
+    stride: u32,
+    bottom_up: bool,
+}
+impl ImageLayout {
+    unsafe fn read(mt: &IMFMediaType) -> Outcome<Self> {
+        let size = mt.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| DECODE)?;
+        let (w, h) = ((size >> 32) as u32, size as u32);
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 1920 * 1080 {
+            return Err("Выбери видео с разрешением до 1080p.");
+        }
+        let pitch = mt
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|p| p as i32)
+            .unwrap_or(-((w * 4) as i32));
+        let stride = pitch.unsigned_abs();
+        if stride < w * 4 || stride % 4 != 0 || u64::from(stride) * u64::from(h) > LIMIT as u64 {
+            return Err(DECODE);
+        }
         Ok(Self {
-            env,
-            controller,
-            web,
-            changes,
+            w,
+            h,
+            stride,
+            bottom_up: pitch < 0,
         })
     }
-    pub fn navigate(&self, url: &str) -> bool {
-        if !engine::allowed(url) {
-            return false;
+}
+struct Sample {
+    data: Vec<u8>,
+    ms: u64,
+}
+unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
+    for _ in 0..64 {
+        let (mut flags, mut time, mut packet) = (0, 0, None);
+        r.ReadSample(
+            id,
+            0,
+            None,
+            Some(&mut flags),
+            Some(&mut time),
+            Some(&mut packet),
+        )
+        .map_err(|_| READ)?;
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err(READ);
         }
-        unsafe { self.web.Navigate(&HSTRING::from(frame_url(url))).is_ok() }
-    }
-    pub fn source_change(&self) -> Option<String> {
-        self.changes.try_recv().ok()?;
-        while self.changes.try_recv().is_ok() {}
-        let mut uri = PWSTR::null();
-        unsafe { self.web.Source(&mut uri).ok()? }
-        Some(canonical(&take_pwstr(uri)))
-    }
-    pub fn layout(&self, top: i32, w: i32, h: i32, show: bool) {
-        unsafe {
-            let _ = self.controller.SetBounds(RECT {
-                left: 0,
-                top,
-                right: w,
-                bottom: h.max(top + 1),
-            });
-            let _ = self.controller.SetIsVisible(show);
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            return Ok(None);
         }
-    }
-    pub fn title(&self) -> Option<String> {
-        let mut ptr = PWSTR::null();
-        unsafe { self.web.DocumentTitle(&mut ptr).ok()? }
-        let title = take_pwstr(ptr);
-        let clean = title.trim().trim_end_matches(" - YouTube");
-        (!clean.is_empty()
-            && clean != "YouTube"
-            && !clean.contains("://")
-            && !clean.contains("io.github.asta7777777.fortube"))
-        .then(|| clean.chars().take(100).collect())
-    }
-    #[cfg(test)]
-    pub fn audio(&self) -> bool {
-        let mut playing = windows_core::BOOL::default();
-        unsafe {
-            self.web
-                .cast::<ICoreWebView2_8>()
-                .is_ok_and(|v| v.IsDocumentPlayingAudio(&mut playing).is_ok())
-                && playing.as_bool()
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            return Err("Формат изменился. Открой видео заново.");
         }
+        let Some(packet) = packet else { continue };
+        let buffer = packet.ConvertToContiguousBuffer().map_err(|_| DECODE)?;
+        let mut ptr = null_mut();
+        let mut n = 0;
+        buffer
+            .Lock(&mut ptr, None, Some(&mut n))
+            .map_err(|_| DECODE)?;
+        let limit = if id == AUDIO { 256 * 1024 } else { LIMIT };
+        if ptr.is_null() || n == 0 || n as usize > limit {
+            let _ = buffer.Unlock();
+            return Err(DECODE);
+        }
+        let data = std::slice::from_raw_parts(ptr, n as usize).to_vec();
+        buffer.Unlock().map_err(|_| DECODE)?;
+        return Ok(Some(Sample {
+            data,
+            ms: time.max(0) as u64 / 10000,
+        }));
     }
-    pub fn ram(&self) -> Option<u64> {
-        unsafe {
-            let items = self
-                .env
-                .cast::<ICoreWebView2Environment8>()
-                .ok()?
-                .GetProcessInfos()
-                .ok()?;
-            let mut n = 0;
-            items.Count(&mut n).ok()?;
-            let mut total = 0;
-            for i in 0..n {
-                let mut pid = 0;
-                items.GetValueAtIndex(i).ok()?.ProcessId(&mut pid).ok()?;
-                if pid > 0 {
-                    total += monitor::process_ram(pid as u32);
-                }
+    Err(READ)
+}
+fn run(worker: &Worker, input: Input, max_height: u64, volume: u8) -> Outcome<()> {
+    let (url, extra, title, item, from) = match input {
+        Input::Search(text) => {
+            worker.event(Event::Results(youtube::search(&text)?));
+            return Ok(());
+        }
+        Input::File(p) => {
+            if !p.is_file() {
+                return Err("Файл не найден.");
             }
-            (total > 0).then_some(total)
+            let title = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            (HSTRING::from(p.as_os_str()), None, title, None, 0)
         }
+        Input::Watch(c) => {
+            let from = u64::from(c.start) * 1000;
+            let source = youtube::open(c, max_height)?;
+            (
+                HSTRING::from(source.video),
+                source.audio,
+                source.item.title.clone(),
+                Some(source.item),
+                from,
+            )
+        }
+    };
+    if worker.stopped() {
+        return Ok(());
+    }
+    let _media = Media::init()?;
+    unsafe {
+        let mut video = reader(&url, true).map_err(|_| BAD_MEDIA)?;
+        let native = video.GetNativeMediaType(VIDEO, 0).map_err(|_| BAD_MEDIA)?;
+        if let Ok(wh) = native.GetUINT64(&MF_MT_FRAME_SIZE) {
+            if (wh >> 32) * (wh & 0xffff_ffff) > 1920 * 1080 {
+                return Err("Выбери видео с разрешением до 1080p.");
+            }
+        }
+        let output = match select(&video, VIDEO, &MFMediaType_Video, &MFVideoFormat_RGB32) {
+            Ok(t) => t,
+            Err(_) => {
+                drop(video);
+                video = reader(&url, false).map_err(|_| BAD_MEDIA)?;
+                select(&video, VIDEO, &MFMediaType_Video, &MFVideoFormat_RGB32)
+                    .map_err(|_| DECODE)?
+            }
+        };
+        let image = ImageLayout::read(&output)?;
+        let duration = video
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|d| PropVariantToInt64(&d).ok())
+            .unwrap_or_default()
+            .max(0) as u64
+            / 10000;
+        let separate = extra
+            .map(|u| reader(&HSTRING::from(u), true))
+            .transpose()
+            .map_err(|_| BAD_MEDIA)?;
+        let audio = separate.as_ref().unwrap_or(&video);
+        let mut has_audio = false;
+        let sound = if let Ok(format) = select(audio, AUDIO, &MFMediaType_Audio, &MFAudioFormat_PCM)
+        {
+            has_audio = true;
+            Output::new(
+                format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0),
+                format
+                    .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                    .unwrap_or(0),
+                format.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0),
+            )
+        } else {
+            let _ = audio.SetStreamSelection(AUDIO, false);
+            None
+        };
+        worker.event(Event::Open {
+            title,
+            item,
+            width: image.w,
+            height: image.h,
+            duration,
+            sound: sound.is_some(),
+        });
+        let mut pipeline = Pipeline {
+            video: &video,
+            separate: separate.as_ref(),
+            worker,
+            image,
+            sound,
+            has_audio,
+            volume,
+            duration,
+            frames: 0,
+            packets: 0,
+        };
+        pipeline.play(from)
     }
 }
-
-// Capture one public test clip on the disposable Windows runner. The shipping
-// binary has no capture path. The test never opens a personal video profile.
-#[cfg(test)]
-impl Player {
-    pub fn test_frame(&self) -> Receiver<bool> {
-        use std::ptr::null_mut;
-        use windows::Win32::System::Com::IStream;
-        use windows_sys::Win32::{System::Com::*, UI::Shell::SHCreateStreamOnFileEx};
-        let (tx, rx) = mpsc::channel();
-        unsafe {
-            let mut raw = null_mut();
-            std::fs::create_dir_all("out").unwrap();
-            let dest = std::env::current_dir()
-                .unwrap()
-                .join("out")
-                .join("embed-test.png");
-            assert!(
-                SHCreateStreamOnFileEx(
-                    monitor::wide(dest.to_str().unwrap()).as_ptr(),
-                    STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE,
-                    0,
-                    1,
-                    null_mut(),
-                    &mut raw
-                ) >= 0
-            );
-            let stream = IStream::from_raw(raw);
-            let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
-                let _ = tx.send(result.is_ok());
-                Ok(())
-            }));
-            self.web
-                .CapturePreview(
-                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-                    &stream,
-                    &handler,
-                )
-                .unwrap();
+struct Pipeline<'a> {
+    video: &'a IMFSourceReader,
+    separate: Option<&'a IMFSourceReader>,
+    worker: &'a Worker,
+    image: ImageLayout,
+    sound: Option<Output>,
+    has_audio: bool,
+    volume: u8,
+    duration: u64,
+    frames: usize,
+    packets: usize,
+}
+impl Pipeline<'_> {
+    unsafe fn seek(&mut self, ms: u64) -> Outcome<()> {
+        if let Some(s) = &mut self.sound {
+            s.reset();
         }
-        rx
+        let pos = PROPVARIANT::from((ms * 10000) as i64);
+        self.video
+            .SetCurrentPosition(&GUID::zeroed(), &pos)
+            .map_err(|_| SEEK)?;
+        if let Some(r) = self.separate {
+            r.SetCurrentPosition(&GUID::zeroed(), &pos)
+                .map_err(|_| SEEK)?;
+        }
+        Ok(())
+    }
+    unsafe fn play(&mut self, mut start: u64) -> Outcome<()> {
+        let mut reset = start > 0;
+        'session: loop {
+            if self.worker.stopped() {
+                return Ok(());
+            }
+            if self.duration > 0 {
+                start = start.min(self.duration.saturating_sub(100));
+            }
+            if reset {
+                self.seek(start)?;
+            }
+            let mut clock: Option<Instant> = None;
+            let mut audio_end = !self.has_audio;
+            let mut audio_until = 0;
+            let mut paused = None;
+            loop {
+                if self.worker.stopped() {
+                    return Ok(());
+                }
+                let Some(v) = sample(self.video, VIDEO)? else {
+                    if self.frames == 0 {
+                        return Err(DECODE);
+                    }
+                    self.worker.event(Event::End {
+                        audio_packets: self.packets,
+                        video_frames: self.frames,
+                    });
+                    match self.worker.rx.recv() {
+                        Ok(Command::Seek(t)) => {
+                            start = t;
+                            reset = true;
+                            continue 'session;
+                        }
+                        _ => return Ok(()),
+                    }
+                };
+                if v.ms + 40 < start {
+                    continue;
+                }
+                let expected = (self.image.stride * self.image.h) as usize;
+                if v.data.len() < expected {
+                    return Err(DECODE);
+                }
+                while !audio_end && audio_until <= v.ms.saturating_add(100) {
+                    if self.worker.stopped() {
+                        return Ok(());
+                    }
+                    let Some(a) = sample(self.separate.unwrap_or(self.video), AUDIO)? else {
+                        audio_end = true;
+                        break;
+                    };
+                    audio_until = a.ms;
+                    if a.ms + 25 < start {
+                        continue;
+                    }
+                    self.packets += 1;
+                    if let Some(snd) = &mut self.sound {
+                        snd.push(a.data, self.volume);
+                    }
+                }
+                let base = clock.get_or_insert_with(Instant::now);
+                let due =
+                    Duration::from_millis(v.ms.saturating_sub(start).min(60 * 60 * 24 * 1000));
+                loop {
+                    let left = due.saturating_sub(base.elapsed());
+                    let cmd = if paused.is_some() {
+                        match self.worker.rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => return Ok(()),
+                        }
+                    } else if left.is_zero() {
+                        match self.worker.rx.try_recv() {
+                            Ok(c) => c,
+                            Err(TryRecvError::Disconnected) => return Ok(()),
+                            Err(TryRecvError::Empty) => break,
+                        }
+                    } else {
+                        match self.worker.rx.recv_timeout(left) {
+                            Ok(c) => c,
+                            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                            Err(RecvTimeoutError::Timeout) => break,
+                        }
+                    };
+                    match cmd {
+                        Command::Stop => return Ok(()),
+                        Command::Volume(v) => self.volume = v,
+                        Command::Seek(t) => {
+                            start = t;
+                            reset = true;
+                            continue 'session;
+                        }
+                        Command::Pause(p) => {
+                            if p && paused.is_none() {
+                                paused = Some(Instant::now())
+                            }
+                            if !p {
+                                if let Some(at) = paused.take() {
+                                    *base += at.elapsed();
+                                }
+                            }
+                            if let Some(s) = &self.sound {
+                                s.pause(p);
+                            }
+                        }
+                    }
+                }
+                if base.elapsed() > due + Duration::from_millis(300) {
+                    *base = Instant::now() - due;
+                }
+                self.frames += 1;
+                self.worker.frame(Frame {
+                    pixels: v.data,
+                    w: self.image.w,
+                    h: self.image.h,
+                    stride: self.image.stride,
+                    bottom_up: self.image.bottom_up,
+                    ms: v.ms,
+                });
+            }
+        }
     }
 }

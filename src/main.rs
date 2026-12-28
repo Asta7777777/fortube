@@ -9,6 +9,9 @@ mod monitor;
 mod paint;
 #[cfg(windows)]
 mod player;
+#[cfg(windows)]
+mod sound;
+mod youtube;
 
 #[cfg(windows)]
 fn main() {

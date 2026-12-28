@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
-pub const CLASS: &str = "ForTube.Native.2";
+pub const CLASS: &str = "ForTube.Native.3";
 pub const REVIEW: u32 = WM_APP + 47;
 pub const LIMIT: usize = 1024;
 pub fn wide(s: &str) -> Vec<u16> {
@@ -165,16 +165,6 @@ unsafe fn mem(h: HANDLE) -> u64 {
 }
 pub fn my_ram() -> u64 {
     unsafe { mem(GetCurrentProcess()) }
-}
-pub fn process_ram(pid: u32) -> u64 {
-    unsafe {
-        let h = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
-        if h.0.is_null() {
-            0
-        } else {
-            mem(h.0)
-        }
-    }
 }
 struct Counters(PDH_HQUERY, PDH_HCOUNTER);
 impl Drop for Counters {
