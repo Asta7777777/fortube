@@ -7,6 +7,77 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows_core::{w, Interface, Result, HSTRING, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::HWND as RawWindow;
 
+// WebView2 serves this document from memory. It gives the official IFrame
+// player a real embedding context. The virtual host is our manifest App ID.
+// No HTTP listener, user data, script injection or files on disk.
+const ORIGIN: &str = "https://io.github.asta7777777.fortube";
+const EMBEDS: &str = "https://www.youtube.com/embed/";
+fn frame_url(url: &str) -> String {
+    match url.strip_prefix(EMBEDS) {
+        Some(rest) => format!("{ORIGIN}/embed/{rest}"),
+        None => url.to_owned(),
+    }
+}
+fn canonical(url: &str) -> String {
+    match url
+        .strip_prefix(ORIGIN)
+        .and_then(|s| s.strip_prefix("/embed/"))
+    {
+        Some(rest) => format!("{EMBEDS}{rest}"),
+        None => url.to_owned(),
+    }
+}
+fn frame_page(url: &str) -> Option<String> {
+    // Build the markup exclusively from a validated ID and bounded integer.
+    let safe = engine::clip(&canonical(url))?;
+    let embed = safe.url(true).replace('&', "&amp;");
+    Some(format!(
+        r#"<!doctype html><html><head><meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<style>html,body,iframe{{margin:0;width:100%;height:100%;border:0;display:block;background:#101014;overflow:hidden}}</style></head>
+<body><iframe title="YouTube" src="{embed}&amp;origin={ORIGIN}" referrerpolicy="strict-origin-when-cross-origin"
+allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" allowfullscreen></iframe></body></html>"#
+    ))
+}
+unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> Result<()> {
+    use windows::Win32::System::Com::IStream;
+    use windows_sys::Win32::UI::Shell::SHCreateMemStream;
+    let context = env.clone();
+    web.AddWebResourceRequestedFilter(
+        &HSTRING::from(format!("{ORIGIN}/*")),
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    )?;
+    let mut token = 0;
+    web.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move|_,args|{
+        let Some(args)=args else{return Ok(())};
+        let mut uri=PWSTR::null();args.Request()?.Uri(&mut uri)?;
+        let url=take_pwstr(uri);
+        let page=frame_page(&url).unwrap_or_default();
+        let response=if page.is_empty(){
+            context.CreateWebResourceResponse(None,404,w!("Not Found"),w!("Cache-Control: no-store"))?
+        }else{
+            let raw=SHCreateMemStream(page.as_ptr(),page.len() as u32);
+            if raw.is_null(){return Err(windows_core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))}
+            let data=IStream::from_raw(raw);
+            context.CreateWebResourceResponse(&data,200,w!("OK"),w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n"))?
+        };
+        args.SetResponse(&response)
+    })),&mut token)
+}
+#[cfg(test)]
+#[test]
+fn local_frame_only_emits_a_validated_link() {
+    let url = "https://www.youtube.com/embed/01a_bcDdE-2?start=54&autoplay=1";
+    assert_eq!(canonical(&frame_url(url)), url);
+    assert_eq!(
+        canonical("https://io.github.asta7777777.fortube.invalid/embed/01a_bcDdE-2"),
+        "https://io.github.asta7777777.fortube.invalid/embed/01a_bcDdE-2"
+    );
+    let page = frame_page(&frame_url(&format!("{url}&evil=<injected>"))).unwrap();
+    assert!(page.contains("start=54") && !page.contains("injected"));
+    assert!(frame_page("file:///bad").is_none());
+}
+
 pub struct Player {
     env: ICoreWebView2Environment,
     controller: ICoreWebView2Controller,
@@ -66,6 +137,7 @@ impl Player {
         controller: ICoreWebView2Controller,
     ) -> Result<Self> {
         let web = controller.CoreWebView2()?;
+        frame_handler(&web, &env)?;
         let settings = web.Settings()?;
         settings.SetIsWebMessageEnabled(false)?;
         settings.SetAreHostObjectsAllowed(false)?;
@@ -85,7 +157,7 @@ impl Player {
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let target = take_pwstr(uri);
-                    if target != "about:blank" && !engine::allowed(&target) {
+                    if target != "about:blank" && !engine::allowed(&canonical(&target)) {
                         args.SetCancel(true)?;
                     }
                 }
@@ -127,40 +199,14 @@ impl Player {
         if !engine::allowed(url) {
             return false;
         }
-        unsafe {
-            let target = HSTRING::from(url);
-            if url.starts_with("https://www.youtube.com/embed/") {
-                // The Referer identifies this Windows app to the official embedded player.
-                let Ok(env) = self.env.cast::<ICoreWebView2Environment2>() else {
-                    return false;
-                };
-                let Ok(web) = self.web.cast::<ICoreWebView2_2>() else {
-                    return false;
-                };
-                let Ok(req) = env.CreateWebResourceRequest(
-                    &target,
-                    w!("GET"),
-                    None,
-                    w!("Referer: https://io.github.asta7777777.fortube/\r\n"),
-                ) else {
-                    return false;
-                };
-                if let Ok(headers) = req.Headers() {
-                    let _ = headers
-                        .SetHeader(w!("Referer"), w!("https://io.github.asta7777777.fortube/"));
-                }
-                web.NavigateWithWebResourceRequest(&req).is_ok()
-            } else {
-                self.web.Navigate(&target).is_ok()
-            }
-        }
+        unsafe { self.web.Navigate(&HSTRING::from(frame_url(url))).is_ok() }
     }
     pub fn source_change(&self) -> Option<String> {
         self.changes.try_recv().ok()?;
         while self.changes.try_recv().is_ok() {}
         let mut uri = PWSTR::null();
         unsafe { self.web.Source(&mut uri).ok()? }
-        Some(take_pwstr(uri))
+        Some(canonical(&take_pwstr(uri)))
     }
     pub fn layout(&self, top: i32, w: i32, h: i32, show: bool) {
         unsafe {
