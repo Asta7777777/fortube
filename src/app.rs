@@ -1005,7 +1005,18 @@ mod tests {
                     })
                 });
                 let start = Instant::now();
-                wait(|| start.elapsed() > Duration::from_secs(8));
+                wait(|| start.elapsed() > Duration::from_secs(9));
+                let frame =
+                    APP.with_borrow(|a| a.as_ref().unwrap().player.as_ref().unwrap().test_frame());
+                let captured = std::cell::Cell::new(false);
+                wait(|| {
+                    if let Ok(ok) = frame.try_recv() {
+                        captured.set(ok);
+                        return true;
+                    }
+                    captured.get()
+                });
+                assert!(captured.get());
                 APP.with_borrow_mut(|a| {
                     let a = a.as_mut().unwrap();
                     let p = a.player.as_ref().unwrap();

@@ -21,6 +21,9 @@ impl Drop for Player {
     }
 }
 pub fn start(parent: RawWindow) -> Option<Receiver<Player>> {
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("ForTube-player-test-{}", std::process::id()));
+    #[cfg(not(test))]
     let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
         .join("ForTube")
         .join("WebProfile");
@@ -142,6 +145,10 @@ impl Player {
                 ) else {
                     return false;
                 };
+                if let Ok(headers) = req.Headers() {
+                    let _ = headers
+                        .SetHeader(w!("Referer"), w!("https://io.github.asta7777777.fortube/"));
+                }
                 web.NavigateWithWebResourceRequest(&req).is_ok()
             } else {
                 self.web.Navigate(&target).is_ok()
@@ -203,5 +210,48 @@ impl Player {
             }
             (total > 0).then_some(total)
         }
+    }
+}
+
+// Capture one public test clip on the disposable Windows runner. The shipping
+// binary has no capture path. The test never opens a personal video profile.
+#[cfg(test)]
+impl Player {
+    pub fn test_frame(&self) -> Receiver<bool> {
+        use std::ptr::null_mut;
+        use windows::Win32::System::Com::IStream;
+        use windows_sys::Win32::{System::Com::*, UI::Shell::SHCreateStreamOnFileEx};
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            let mut raw = null_mut();
+            std::fs::create_dir_all("out").unwrap();
+            let dest = std::env::current_dir()
+                .unwrap()
+                .join("out")
+                .join("embed-test.png");
+            assert!(
+                SHCreateStreamOnFileEx(
+                    monitor::wide(dest.to_str().unwrap()).as_ptr(),
+                    STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE,
+                    0,
+                    1,
+                    null_mut(),
+                    &mut raw
+                ) >= 0
+            );
+            let stream = IStream::from_raw(raw);
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                let _ = tx.send(result.is_ok());
+                Ok(())
+            }));
+            self.web
+                .CapturePreview(
+                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    &stream,
+                    &handler,
+                )
+                .unwrap();
+        }
+        rx
     }
 }
