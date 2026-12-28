@@ -56,9 +56,24 @@ A small Windows video player and a process review for Fortnite. Paste a link, se
 
 A single pending video frame feeds the UI. The narrow audio queue has a limit of 32 PCM blocks. The header shows the current working set and the highest sample observed during this video. On a slow display, a newer frame can replace a pending one.
 
-The target is **50–100 MiB while playing**. The Windows build measures local and HTTPS playback separately using the same H.264 and AAC test pattern. The process working set includes resident shared pages. Results depend on the input, network buffering and Windows codecs.
+The [Windows x64 release run](https://github.com/Asta7777777/fortube/actions/runs/52360331683) measured the same 12-second 720p H.264 and AAC pattern from a local file and over HTTPS. Both runs completed with zero browser child processes. The working set includes resident shared pages.
 
-Public YouTube search returned results in testing. YouTube asked for account verification on the hosted runner, so continuous playback from YouTube and its working set remain unverified.
+| Source | Mean | Process peak | Samples |
+| --- | ---: | ---: | ---: |
+| Local MP4 | 45.1 MiB | 47.9 MiB | 59 |
+| Direct HTTPS MP4 | 52.4 MiB | 55.0 MiB | 62 |
+| YouTube watch page | Unverified | Unverified | Account verification required |
+
+The 50–100 MiB target was met on the direct HTTPS sample. YouTube search returned seven public results, but the test video required verification. **Memory during actual YouTube playback remains unverified.** Longer streams, separate tracks, resolution and hardware can change these numbers.
+
+<details>
+<summary>View a decoded test frame</summary>
+
+[![Native ForTube displaying a decoded 720p test frame](docs/playing.png)](docs/playing.png)
+
+The UI test pauses on a decoded color pattern and checks that the top and bottom rows are in the correct order. The screenshot shows the test process on a runner without active audio output. The playback benchmarks above use the release executable.
+
+</details>
 
 <details>
 <summary>How to reproduce the benchmark</summary>
