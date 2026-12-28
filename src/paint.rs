@@ -81,6 +81,7 @@ pub struct View {
     pub sort: usize,
     pub scroll: usize,
     pub native: u64,
+    pub high_water: u64,
 
     pub snap: Snapshot,
 
@@ -293,17 +294,12 @@ impl Canvas<'_> {
         } else {
             "Rust  /  x64".into()
         };
-        self.label(
-            406,
-            0,
-            w - 480,
-            56,
-            &format!("{status}     /     RAM  {}", ram(v.native)),
-            14,
-            0xd4d3e6,
-            550,
-            DT_RIGHT,
-        );
+        let memory = if v.high_water > 0 {
+            format!("RAM  {}    /    макс. {}", ram(v.native), ram(v.high_water))
+        } else {
+            format!("{status}     /     RAM  {}", ram(v.native))
+        };
+        self.label(406, 0, w - 480, 56, &memory, 14, 0xd4d3e6, 550, DT_RIGHT);
         self.button(Menu, w - 56, 0, 56, 56, "•••", INK, WHITE);
     }
     fn playback(&mut self) {
@@ -1163,6 +1159,75 @@ pub unsafe fn paint(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map
     map
 }
 #[cfg(test)]
+pub unsafe fn screenshot(v: &View, name: &str) {
+    std::fs::create_dir_all("out").unwrap();
+    let tasks = v.tasks;
+    let (w, h, dpi) = (1075, 815, 120);
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biPlanes = 1;
+    let dc = CreateCompatibleDC(null_mut());
+    let mut ptr = null_mut();
+    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    assert!(!ptr.is_null());
+    let old = SelectObject(dc, bitmap);
+    let map = draw(dc, w, h, dpi, v);
+    assert!(map
+        .iter()
+        .any(|e| e.1 == if tasks { Action::Stop } else { Action::Search }));
+    if !tasks {
+        let (x, y, width, height) = edit(logical(w, dpi), v.active);
+        Canvas {
+            d: dc,
+            dpi,
+            w,
+            h,
+            map: vec![],
+            v,
+        }
+        .label(
+            x,
+            y,
+            width,
+            height,
+            "Ссылка YouTube или запрос",
+            18,
+            MUTED,
+            400,
+            0,
+        );
+    }
+    if let Some(f) = &v.frame {
+        frame(dc, playback_rect(w, h, dpi), f);
+    }
+    GdiFlush();
+    let data = std::slice::from_raw_parts(ptr.cast::<u8>(), (w * h * 4) as usize);
+    let rgb: Vec<_> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|x| [x[2], x[1], x[0]])
+        .collect();
+    let mut writer = png::Encoder::new(
+        std::fs::File::create(format!("out/{name}.png")).unwrap(),
+        w as u32,
+        h as u32,
+    );
+    writer.set_color(png::ColorType::Rgb);
+    writer
+        .write_header()
+        .unwrap()
+        .write_image_data(&rgb)
+        .unwrap();
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1171,6 +1236,7 @@ mod tests {
             std::fs::create_dir_all("out").unwrap();
             let mut v = View {
                 native: 14 * MB,
+                eco: true,
                 watching: true,
                 game: true,
                 ..Default::default()
@@ -1202,69 +1268,10 @@ mod tests {
                     ],
                 });
             }
-            let (w, h, dpi) = (1075, 815, 120);
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = w;
-            info.bmiHeader.biHeight = -h;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biPlanes = 1;
-            let dc = CreateCompatibleDC(null_mut());
-            let mut ptr = null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
-            assert!(!ptr.is_null());
-            let old = SelectObject(dc, bitmap);
             for (tasks, name) in [(false, "start"), (true, "preview")] {
                 v.tasks = tasks;
-                let map = draw(dc, w, h, dpi, &v);
-                assert!(map
-                    .iter()
-                    .any(|e| e.1 == if tasks { Action::Stop } else { Action::Search }));
-                if !tasks {
-                    let (x, y, width, height) = edit(logical(w, dpi), false);
-                    Canvas {
-                        d: dc,
-                        dpi,
-                        w,
-                        h,
-                        map: vec![],
-                        v: &v,
-                    }
-                    .label(
-                        x,
-                        y,
-                        width,
-                        height,
-                        "Ссылка YouTube или запрос",
-                        18,
-                        MUTED,
-                        400,
-                        0,
-                    );
-                }
-                GdiFlush();
-                let data = std::slice::from_raw_parts(ptr.cast::<u8>(), (w * h * 4) as usize);
-                let rgb: Vec<_> = data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|x| [x[2], x[1], x[0]])
-                    .collect();
-                let mut writer = png::Encoder::new(
-                    std::fs::File::create(format!("out/{name}.png")).unwrap(),
-                    w as u32,
-                    h as u32,
-                );
-                writer.set_color(png::ColorType::Rgb);
-                writer
-                    .write_header()
-                    .unwrap()
-                    .write_image_data(&rgb)
-                    .unwrap();
+                screenshot(&v, name);
             }
-            SelectObject(dc, old);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
         }
     }
 }

@@ -327,6 +327,7 @@ impl App {
         self.current = None;
         self.v.frame = None;
         self.v.duration = 0;
+        self.v.high_water = 0;
         self.v.title.clear();
         self.v.active = false;
         self.v.browse = false;
@@ -339,7 +340,10 @@ impl App {
     }
     unsafe fn start(&mut self, input: youtube::Input) {
         self.unload();
-        if matches!(input, youtube::Input::Search(_) | youtube::Input::File(_)) {
+        if matches!(
+            input,
+            youtube::Input::Search(_) | youtube::Input::File(_) | youtube::Input::Https(_)
+        ) {
             self.v.results.clear();
             self.v.offset = 0;
         }
@@ -463,6 +467,10 @@ impl App {
                 .is_none_or(|f| f.ms / 1000 != frame.ms / 1000);
             self.v.frame = Some(frame);
             self.v.loading = false;
+            if clock_changed {
+                self.v.native = monitor::my_ram();
+                self.v.high_water = self.v.high_water.max(self.v.native);
+            }
             if !self.v.tasks && IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 {
                 if clock_changed {
                     self.redraw()
@@ -864,6 +872,9 @@ impl App {
                     let native = monitor::my_ram();
                     if self.v.native.div_ceil(1048576) != native.div_ceil(1048576) {
                         self.v.native = native;
+                        if self.v.frame.is_some() {
+                            self.v.high_water = self.v.high_water.max(native);
+                        }
                         self.redraw();
                     }
                 }
@@ -1040,7 +1051,14 @@ pub fn run() {
                     let a = a.as_mut().unwrap();
                     a.measure = true;
                     a.v.watching = false;
-                    a.start(youtube::Input::File(sample));
+                    let source = match std::env::var("FORTUBE_MEASURE_MEDIA") {
+                        Ok(url) => match youtube::input(&url) {
+                            Ok(input @ youtube::Input::Https(_)) => input,
+                            _ => std::process::exit(6),
+                        },
+                        Err(_) => youtube::Input::File(sample),
+                    };
+                    a.start(source);
                 });
             } else if !watch || !tray {
                 PostMessageW(hwnd, OPEN, tasks as usize, 0);
@@ -1138,6 +1156,7 @@ mod tests {
                 assert!(a.rendered > 1);
                 a.action(Action::Toggle);
                 assert!(a.v.paused);
+                paint::screenshot(&a.v, "playing");
                 a.action(Action::Forward);
             });
             wait(|| {

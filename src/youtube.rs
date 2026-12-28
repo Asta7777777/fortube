@@ -19,6 +19,7 @@ pub enum Input {
     Search(String),
     Watch(Clip),
     File(std::path::PathBuf),
+    Https(String),
 }
 const DENIED: &str = "YouTube запросил вход или проверку. Этот ролик сейчас недоступен.";
 const UNAVAILABLE: &str = "YouTube не выдал прямой поток MP4 для этого видео.";
@@ -34,6 +35,9 @@ pub fn input(s: &str) -> Outcome<Input> {
         .unwrap_or(s);
     if let Some(c) = clip(&format!("https://{raw}")) {
         return Ok(Input::Watch(c));
+    }
+    if direct(s) {
+        return Ok(Input::Https(s.to_owned()));
     }
     if s.contains("://")
         || s.contains("youtube.com/")
@@ -109,6 +113,22 @@ fn results(doc: &str) -> Outcome<Vec<Item>> {
     } else {
         Ok(found)
     }
+}
+fn direct(s: &str) -> bool {
+    let Some((host, rest)) = s.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    if !host.contains('.')
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    {
+        return false;
+    }
+    let path = rest.split('?').next().unwrap_or_default();
+    s.bytes()
+        .all(|c| c.is_ascii_graphic() && c != b'\\' && c != b'#')
+        && path.to_ascii_lowercase().ends_with(".mp4")
 }
 fn media_url(s: &str) -> bool {
     let Some((host, path)) = s.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
@@ -342,6 +362,19 @@ mod tests {
         }
         assert!(input("https://youtube.com.evil.example").is_err());
         assert!(matches!(input("youtu.be/01a_bcDdE-2"), Ok(Input::Watch(_))));
+    }
+    #[test]
+    fn direct_video_input() {
+        let url = "https://media.example/clock.mp4?sample=1";
+        assert!(matches!(input(url),Ok(Input::Https(value)) if value==url));
+        for s in [
+            "https://a.com@b.com/a.mp4",
+            "http://example.org/a.mp4",
+            "file:///test.mp4",
+            "https://example.org/a.mp4.exe",
+        ] {
+            assert!(input(s).is_err());
+        }
     }
     #[test]
     fn public_search() {

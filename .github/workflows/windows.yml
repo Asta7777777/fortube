@@ -44,39 +44,58 @@ jobs:
         run: |
           cargo test --locked -- --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit 1 }
+      - name: Resolve this commit's private test fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $url = gh api "repos/${env:GITHUB_REPOSITORY}/contents/tests/clock.mp4?ref=$env:GITHUB_SHA" --jq .download_url
+          if (!$url -or !$url.StartsWith('https://raw.githubusercontent.com/')) { throw 'Fixture URL unavailable' }
+          Write-Host "::add-mask::$url"
+          "CLOCK_URI=$url" >> $env:GITHUB_ENV
       - name: Measure the release EXE during 720p playback
         shell: pwsh
         run: |
+          $url = $env:CLOCK_URI
+          Remove-Item Env:CLOCK_URI
           Copy-Item target/release/ForTube.exe out/
           Copy-Item tests/clock.mp4 out/
           $exe = (Resolve-Path out/ForTube.exe).Path
-          $p = Start-Process $exe -ArgumentList '--measure' -PassThru
-          $clock = [Diagnostics.Stopwatch]::StartNew()
-          $samples = @()
-          $browser = @()
-          $peak = 0
-          $title = ''
-          try {
-            while (!$p.HasExited -and $clock.Elapsed.TotalSeconds -lt 45) {
-              Start-Sleep -Milliseconds 180
-              $p.Refresh()
-              if ($p.HasExited) { break }
-              if ($p.MainWindowTitle) { $title = $p.MainWindowTitle }
-              $peak = [Math]::Max([long]$peak, [long]$p.PeakWorkingSet64)
-              if ($clock.Elapsed.TotalSeconds -gt 1) { $samples += $p.WorkingSet64 }
-              if (($samples.Count % 10) -eq 1) {
-                $browser += @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | Where-Object Name -Match '^(chrome|msedge|msedgewebview2|brave|firefox)\.exe$')
+          function Measure-Playback([string] $source) {
+            $p = Start-Process $exe -ArgumentList '--measure' -PassThru
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $samples = @()
+            $browser = @()
+            $peak = 0
+            $title = ''
+            try {
+              while (!$p.HasExited -and $clock.Elapsed.TotalSeconds -lt 45) {
+                Start-Sleep -Milliseconds 180
+                $p.Refresh()
+                if ($p.HasExited) { break }
+                if ($p.MainWindowTitle) { $title = $p.MainWindowTitle }
+                $peak = [Math]::Max([long]$peak, [long]$p.PeakWorkingSet64)
+                if ($clock.Elapsed.TotalSeconds -gt 1) { $samples += $p.WorkingSet64 }
+                if (($samples.Count % 10) -eq 1) {
+                  $browser += @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | Where-Object Name -Match '^(chrome|msedge|msedgewebview2|brave|firefox)\.exe$')
+                }
               }
+              if (!$p.HasExited) { throw 'Playback did not finish in time' }
+              $p.WaitForExit()
+              Write-Host "BENCH $source title=$title exit=$($p.ExitCode) seconds=$($clock.Elapsed.TotalSeconds) samples=$($samples.Count) browsers=$($browser.Count)"
+              if ($p.ExitCode -ne 0 -or $samples.Count -lt 12 -or $title -ne 'ForTube' -or $browser.Count) { throw 'Invalid playback' }
+              $ws = $samples | Measure-Object -Minimum -Maximum -Average
+              Write-Host "BENCH $source working_set_bytes min=$($ws.Minimum) avg=$($ws.Average) max=$($ws.Maximum) peak=$peak exe_bytes=$((Get-Item $exe).Length)"
+            } finally {
+              if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
             }
-            if (!$p.HasExited) { throw 'Playback did not finish in time' }
-            $p.WaitForExit()
-            Write-Host "BENCH title=$title exit=$($p.ExitCode) seconds=$($clock.Elapsed.TotalSeconds) samples=$($samples.Count) browsers=$($browser.Count)"
-            if ($p.ExitCode -ne 0 -or $samples.Count -lt 12 -or $title -ne 'ForTube' -or $browser.Count) { throw 'Invalid playback' }
-            $ws = $samples | Measure-Object -Minimum -Maximum -Average
-            Write-Host "BENCH working_set_bytes min=$($ws.Minimum) avg=$($ws.Average) max=$($ws.Maximum) peak=$peak exe_bytes=$((Get-Item $exe).Length)"
-          } finally {
-            if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
           }
+          Measure-Playback 'local'
+          # Only the read-only, short-lived URL for our test pattern is passed
+          # to the benchmark. The repository token stays out of the player.
+          $env:FORTUBE_MEASURE_MEDIA = $url
+          Measure-Playback 'HTTPS'
+          Remove-Item Env:FORTUBE_MEASURE_MEDIA
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ForTube.exe" | Set-Content out/SHA256SUMS.txt -Encoding ascii
           Write-Host "SHA256=$hash"
@@ -88,6 +107,7 @@ jobs:
             out/SHA256SUMS.txt
             out/preview.png
             out/start.png
+            out/playing.png
           if-no-files-found: error
           retention-days: 10
 

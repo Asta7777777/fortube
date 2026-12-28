@@ -282,6 +282,13 @@ fn run(worker: &Worker, input: Input, max_height: u64, volume: u8) -> Outcome<()
             worker.event(Event::Results(youtube::search(&text)?));
             return Ok(());
         }
+        Input::Https(url) => (
+            HSTRING::from(url),
+            None,
+            String::from("MP4  /  HTTPS"),
+            None,
+            0,
+        ),
         Input::File(p) => {
             if !p.is_file() {
                 return Err("Файл не найден.");
