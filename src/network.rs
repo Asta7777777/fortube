@@ -70,7 +70,7 @@ impl Cache {
         let permitted = permitted
             || (host == "raw.githubusercontent.com"
                 && path.starts_with("Asta7777777/fortube/")
-                && path.ends_with("/tests/clock.mp4"));
+                && (path.ends_with("/tests/clock.mp4") || path.ends_with("/tests/eco.mp4")));
         if !permitted || cancel.load(Ordering::Acquire) {
             return None;
         }

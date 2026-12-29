@@ -3,7 +3,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Asta7777777/fortube/releases/latest/download/ForTube.exe"><strong>Download ForTube.exe</strong></a>
+  <a href="https://github.com/Asta7777777/fortube/releases/latest/download/ForTube-portable.zip"><strong>Download portable ZIP</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/Asta7777777/fortube/releases/latest/download/ForTube.exe">Standalone EXE</a>
   &nbsp; · &nbsp;
   <a href="https://github.com/Asta7777777/fortube/releases/latest">Release notes &amp; checksum</a>
   &nbsp; · &nbsp;
@@ -14,14 +16,15 @@
 
 # One click from your feed to the player
 
-Open a video in ForTube and click **Video only**. The current YouTube player fills the window while the app checks whether it can switch to Rust. No links to paste or second sign-in.
+Open a video in ForTube and click **Video only**. The app remembers your position and tries a smaller player in the same window. No links to paste. The label tells you which player is running.
 
-| Player label | What happens |
+| Player | What stays in memory |
 | --- | --- |
-| **Rust** | The app decoded a frame and audio from a compatible stream. WebView2 exits before playback transfers to Rust. |
-| **YouTube / WebView2** | The site keeps playing in the same window with its own controls. This uses browser memory and avoids losing your video when a direct stream fails. |
+| **Rust** | The native player and Windows codecs. ForTube waits for its browser processes to exit before starting playback. |
+| **WebView2 Lite** | A fresh browser with the official YouTube player, without the feed, comments or recommendations page. |
+| **WebView2** | The original watch page when the current player cannot safely transfer, for example during an ad or a live broadcast. |
 
-**Fullscreen** fills your monitor in either mode. Press **Esc** to restore the previous window. Choose **Full YouTube** to return to the page. A video that requires sign-in or is unavailable on YouTube keeps those requirements.
+Click **Fullscreen** to fill the monitor. Press **Esc** to restore the previous window. Choose **Full YouTube** to go back to the site. YouTube’s sign-in and viewing requirements still apply.
 
 ## Language
 
@@ -29,9 +32,9 @@ ForTube checks your Windows display language at launch. Russian Windows uses Rus
 
 ## Start here
 
-1. On Windows 10 or 11 x64, exit the old ForTube instance from the tray and replace **ForTube.exe**. Open the new file normally. Keep the same path if you use Windows startup.
+1. On Windows 10 or 11 x64, exit the old copy from the tray. Extract **ForTube-portable.zip**, leave **ForTube-tools** beside **ForTube.exe** and launch the EXE. The standalone download works without the extra format lookup. Keep the same path if you use Windows startup.
 2. Use YouTube’s sign-in button. ForTube reuses the 2.1 profile on every launch. The profile lives in `%LOCALAPPDATA%\ForTube\WebProfile`. Google controls session lifetime and [can restrict embedded sign-in](https://support.google.com/accounts/answer/7675428?hl=en).
-3. Start a video on YouTube. Click **Video only** above the player. ForTube checks the video ID, current time, pause state and volume before switching. If the check fails, the page stays open.
+3. Start a video on YouTube. Click **Video only** above the player. ForTube checks the video ID, current time, pause state and volume before switching. ForTube tries the native player first when the video can be transferred.
 4. Click **Fullscreen** for borderless video. Click **Full YouTube** in the control bar to return to the same watch page at the current position. Closing the window unloads the player and leaves the watcher in the tray when available.
 
 **Requirements.** The site needs [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If it is missing, ForTube offers WinGet and an official installer link. Chrome and the Edge browser are optional. The native engine uses Windows Media Foundation with H.264 and AAC support.
@@ -55,15 +58,15 @@ These shortcuts apply to the Rust player. YouTube keeps its own controls in comp
 
 ## Memory
 
-The Rust player probes up to three compatible sources for a few seconds. During this check, WebView2 and the silent probe can briefly use memory together. The app waits for its own browser exit notification and process handles before presenting native video or playing audio. When minimized or on the process tab, the decoder skips converting unseen frames.
+**Video only** prioritizes streams close to **360p** for smaller frame buffers. The picture can look softer in fullscreen. ForTube closes the previous browser before starting the native decoder, reuses display buffers and avoids copying a full decoded frame before conversion. Its range reader caches up to **512 KiB per track**. Windows codecs and adaptive streams use additional memory.
 
-The compatibility player keeps the existing WebView2 instance. Its footer shows the combined working sets of ForTube and its browser processes when available. This can be hundreds of megabytes. The app requests the low memory target from WebView2. Choose **Unload** to stop playback and release the browser.
+On videos that need YouTube’s own player, ForTube tries a standalone embed in a fresh WebView2 session. Browser playback can still use hundreds of megabytes. The footer includes browser working sets when available. Choose **Unload** to stop playback and close the browser. The process watcher stays available.
 
 ### Compatible videos
 
-The native decoder checks direct MP4 sources up to 720p and 30 fps, including combined streams and separate AAC audio. H.264, VP9 and AV1 support depends on installed Windows codecs. Only URLs supplied by the selected video are used. ForTube does not compute signatures, copy account cookies or passwords, or implement DRM playback.
+The Rust player checks direct MP4 streams up to 720p and 30 fps, including separate AAC tracks. It also tries compatible HLS and DASH manifests through Windows media APIs. Support depends on the codecs installed. Native playback does not sync YouTube watch history. If the embed cannot play a video, choose **Full YouTube** to return to the watch page.
 
-A small script reads the current playback state and temporarily sizes the existing YouTube player to the window. It restores the page when you return. The site handles streams that require its own player, including live video. Native playback does not sync YouTube watch history. If a native stream fails after switching, the app opens the watch page at the last displayed position.
+The portable edition includes an optional copy of [yt-dlp 2026.12.12](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12). After the page’s sources fail, ForTube can ask it for format metadata for a public video by ID. The helper runs with browser cookies, plugins, external JavaScript runtimes and remote components disabled. It exits before ForTube starts playback. The app checks its SHA-256 digest and accepts only matching, unrestricted video metadata and supported media hosts. Remove **ForTube-tools** to disable this step. The folder includes the upstream binary, source archive, license and third-party notices.
 
 <details>
 <summary>See the unloaded player and shortcuts</summary>
@@ -114,6 +117,6 @@ cargo build --release --locked
 
 The [Windows workflow](.github/workflows/windows.yml) builds and launches the EXE, checks its startup modes and measures a full switch using a temporary profile. Set `$env:FORTUBE_VIDEO_CHECK = "1"` before `cargo test --release --locked -- --test-threads=1 --nocapture` to include the WebView2 lifecycle tests. The [12-second test pattern](tests/clock.mp4) contains 720p video and silent AAC audio. The tests verify process exit, frame presentation, seeking, both fullscreen modes and profile storage after restarting the browser.
 
-The executable is unsigned. Run `Get-FileHash .\ForTube.exe -Algorithm SHA256` and compare the result with **SHA256SUMS.txt** from the same release.
+The ForTube executable is unsigned. Run `Get-FileHash .\ForTube-portable.zip -Algorithm SHA256` or `Get-FileHash .\ForTube.exe -Algorithm SHA256` and compare the result with **SHA256SUMS.txt** from the same release.
 
 <sub>ForTube is an independent utility. YouTube, Google, Fortnite, Epic Games and other names belong to their respective owners.</sub>

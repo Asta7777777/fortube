@@ -22,7 +22,7 @@ const SNAPSHOT: &str = r#"(() => {
     // use data from the previous watch page, even as a secondary source.
     const candidates = [current, initial].filter(x => x?.videoDetails?.videoId === id);
     const d = candidates[0]?.videoDetails || {};
-    const status = candidates[0]?.playabilityStatus?.status;
+    const status = candidates.find(x=>x.playabilityStatus?.status)?.playabilityStatus?.status;
     const streams = status === 'OK' && !d.isPrivate && !d.isLive
         ? candidates.filter(x => x.playabilityStatus?.status === 'OK' &&
             !x.videoDetails.isPrivate && !x.videoDetails.isLive).map(x => x.streamingData) : [];
@@ -49,12 +49,14 @@ const SNAPSHOT: &str = r#"(() => {
     }
     return {
         videoDetails:{videoId:id, title:String(d.title||'YouTube').slice(0,160),
-            isPrivate:!!d.isPrivate, isLive:!!d.isLive},
+            isPrivate:!!d.isPrivate, isLive:!!d.isLive, isUnlisted:!!(d.isUnlisted || candidates[0]?.microformat?.playerMicroformatRenderer?.isUnlisted)},
         playabilityStatus:{status,playableInEmbed:candidates[0]?.playabilityStatus?.playableInEmbed},
         time:Number.isFinite(time) ? time : null,
         paused:!!(v?.paused && v?.readyState > 1 && !v?.ended),
         volume: v ? (v.muted ? 0 : Math.round(v.volume*100)) : null,
-        streamingData:{formats:formatsNow,adaptiveFormats:collect('adaptiveFormats')}
+        streamingData:{formats:formatsNow,adaptiveFormats:collect('adaptiveFormats'),
+            hlsManifestUrl:streams.find(t=>t?.hlsManifestUrl)?.hlsManifestUrl,
+            dashManifestUrl:streams.find(t=>t?.dashManifestUrl)?.dashManifestUrl}
     };
 })()"#;
 

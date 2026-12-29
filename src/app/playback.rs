@@ -154,7 +154,9 @@ impl App {
         }
         let state = youtube::snapshot(c, &data, self.v.volume);
         match state {
-            Ok(input) => {
+            Ok(input)
+                if input.embed || !input.sources.is_empty() || !input.manifests.is_empty() =>
+            {
                 self.v.volume = input.volume;
                 self.v.paused = input.paused;
                 if input.volume > 0 {
@@ -165,7 +167,7 @@ impl App {
             }
             // Never interrupt an ad, a restricted player or a changed video.
             // These have no transferable stream. Keep controls accessible.
-            Err(_) => {
+            _ => {
                 self.v.web_video = true;
                 self.v.loading = false;
                 self.v.transition = false;

@@ -1,5 +1,4 @@
-//! Only direct URLs from the currently playing document are candidates.
-//! Keep the official player when the page doesn't supply a usable stream.
+//! Validate candidate media for the current video and optional public lookup.
 use crate::{engine::Clip, lang::Text as T};
 use serde_json::Value;
 pub type Outcome<A> = Result<A, T>;
@@ -14,6 +13,9 @@ pub struct Playback {
     pub volume: u8,
     pub title: String,
     pub sources: Vec<Source>,
+    pub manifests: Vec<String>,
+    pub embed: bool,
+    pub public_lookup: bool,
 }
 
 pub fn media_url(s: &str) -> bool {
@@ -29,6 +31,17 @@ pub fn media_url(s: &str) -> bool {
         && path.starts_with("videoplayback?")
         && s.len() < 16384
         && s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+}
+
+pub fn manifest_url(url: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|u| u.split_once('/')) else {
+        return false;
+    };
+    (host == "manifest.googlevideo.com" || host == "manifest.youtube.com")
+        && (path.starts_with("api/manifest/hls_") || path.starts_with("api/manifest/dash/"))
+        && url.len() < 16384
+        && !url.contains('#')
+        && url.bytes().all(|c| c.is_ascii_graphic() && c != 92)
 }
 
 // Prefer 360p for a small playback surface. Reserve a retry for an independent
@@ -107,6 +120,12 @@ pub fn snapshot(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback>
         return Err(T::Denied);
     }
     let sources = candidates(&v["streamingData"]);
+    let manifests = ["hlsManifestUrl", "dashManifestUrl"]
+        .iter()
+        .filter_map(|k| v["streamingData"][*k].as_str())
+        .filter(|u| manifest_url(u))
+        .map(str::to_owned)
+        .collect();
 
     let position = v["time"]
         .as_f64()
@@ -118,6 +137,10 @@ pub fn snapshot(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback>
         clip,
         position,
         sources,
+        manifests,
+        embed: v["playabilityStatus"]["playableInEmbed"] != false,
+        public_lookup: details["isUnlisted"] != true
+            && v["playabilityStatus"]["playableInEmbed"] != false,
         title: details["title"]
             .as_str()
             .unwrap_or("YouTube")
@@ -133,6 +156,60 @@ pub fn snapshot(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback>
             .unwrap_or(volume),
     })
 }
+// A separate lookup can only contribute anonymous, unrestricted VOD formats.
+pub fn public_formats(id: &str, out: &str) -> Option<(Vec<Source>, Vec<String>)> {
+    let mut it = out.trim().splitn(5, '\t');
+    if it.next()? != id
+        || it.next()? != "public"
+        || !it.next()?.eq_ignore_ascii_case("false")
+        || it.next()?.parse::<u32>().ok()? != 0
+    {
+        return None;
+    }
+    let list: Vec<Value> = serde_json::from_str(it.next()?).ok()?;
+    let mut tracks = vec![];
+    let mut manifests = vec![];
+    for f in list.iter().take(128) {
+        if f["has_drm"] != false && !f["has_drm"].is_null() {
+            continue;
+        }
+        let Some(url) = f["url"].as_str() else {
+            continue;
+        };
+        let video = f["vcodec"].as_str().unwrap_or("none");
+        let audio = f["acodec"].as_str().unwrap_or("none");
+        let h = f["height"].as_u64().unwrap_or(0);
+        let fps = f["fps"].as_f64().unwrap_or(30.0);
+        if h > 720 || fps > 30.0 {
+            continue;
+        }
+        if manifest_url(url) && h > 0 && audio != "none" && video != "none" {
+            manifests.push((h.abs_diff(360), url.to_owned()));
+            continue;
+        }
+        if f["protocol"] != "https" || !media_url(url) {
+            continue;
+        }
+        let mime = if video == "none" && audio.starts_with("mp4a") {
+            format!("audio/mp4; codecs={audio}")
+        } else if matches!(f["ext"].as_str(), Some("mp4"))
+            && (audio == "none" || audio.starts_with("mp4a"))
+        {
+            format!("video/mp4; codecs={video},{audio}")
+        } else {
+            continue;
+        };
+        tracks.push(serde_json::json!({"url":url,"height":h,"fps":fps as u64,"mimeType":mime}));
+    }
+    manifests.sort_unstable();
+    manifests.dedup();
+    let data = serde_json::json!({"formats":tracks});
+    Some((
+        candidates(&data),
+        manifests.into_iter().take(2).map(|p| p.1).collect(),
+    ))
+}
+
 #[cfg(test)]
 fn transfer(clip: Clip, response: &str, volume: u8) -> Outcome<Playback> {
     let s = snapshot(clip, response, volume)?;
@@ -238,6 +315,28 @@ mod tests {
         let p = transfer(c(), &v.to_string(), 80).unwrap();
         assert_eq!((p.clip.start, p.position, p.volume), (94, 94375, 0));
         assert!(p.paused);
+    }
+    #[test]
+    fn public_lookup_checks_identity_availability_and_codecs() {
+        let url = format!("{PREFIX}public");
+        let manifest = "https://manifest.googlevideo.com/api/manifest/hls_playlist/test.m3u8";
+        let formats = json!([{"url":url,"vcodec":"avc1","acodec":"mp4a","height":360,"ext":"mp4","protocol":"https"},{"url":manifest,"vcodec":"avc1","acodec":"mp4a","height":360,"protocol":"m3u8_native"}]);
+        let id = &c().id;
+        let output = format!("{id}\tpublic\tFalse\t0\t{formats}");
+        let (direct, adaptive) = public_formats(id, &output).unwrap();
+        assert_eq!(direct[0].video, url);
+        assert_eq!(adaptive, [manifest]);
+        for bad in [
+            output.replace("public", "private"),
+            output.replace("False", "True"),
+            output.replace("\t0\t", "\t18\t"),
+            output.replace(id, "abcdefghijk"),
+        ] {
+            assert!(public_formats(id, &bad).is_none());
+        }
+        assert!(!manifest_url(
+            "https://manifest.googlevideo.com.evil.example/api/manifest/hls_playlist/test.m3u8"
+        ));
     }
     #[test]
     fn permits_mp4_with_optional_windows_codecs() {

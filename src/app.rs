@@ -1357,7 +1357,14 @@ mod tests {
             assert_eq!(a.hwnd, hwnd);
             assert_eq!(IsWindowVisible(a.edit), 0);
             let f = a.v.frame.as_ref().unwrap();
-            assert_eq!((f.w, f.h), (1280, 720));
+            let eco = std::env::var_os("FORTUBE_ECO_TEST").is_some();
+            assert_eq!((f.w, f.h), if eco { (640, 360) } else { (1280, 720) });
+            println!(
+                "HANDOFF frame={}x{} web_running={}",
+                f.w,
+                f.h,
+                a.player.is_some()
+            );
             assert!(f.ms < 5500 && a.v.duration > 11000);
             assert_eq!(a.v.title, "ForTube   /   720p");
         });
@@ -1631,6 +1638,29 @@ mod tests {
                     a.action(Action::Unload);
                     assert!(a.player.is_none() && a.decoder.is_none() && !a.v.active);
                 });
+                // Measure the independent official embed on the same runner.
+                // This reports page memory even if YouTube requests sign-in.
+                wait(|| inspect(|a| a.closing.is_none()));
+                APP.with_borrow_mut(|a| {
+                    let a = a.as_mut().unwrap();
+                    a.navigate(wanted.url(true));
+                    a.current = Some(wanted.clone());
+                });
+                wait(|| inspect(|a| a.v.embed && a.player.is_some()));
+                let clock = Instant::now();
+                wait(|| clock.elapsed() > Duration::from_secs(8));
+                inspect(|a| {
+                    let p = a.player.as_ref().unwrap();
+                    println!(
+                        "EMBED_VIEW native={} player={:?} has_audio={} frame_only={}",
+                        monitor::my_ram(),
+                        p.ram(),
+                        p.audio(),
+                        p.source()
+                            .is_some_and(|s| s.starts_with("https://www.youtube.com/embed/"))
+                    );
+                });
+                APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Unload));
             }
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             APP.replace(None);

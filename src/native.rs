@@ -1,5 +1,7 @@
 //! Rust playback loop over Windows codec APIs. Only a single pending frame
 //! crosses the worker/UI boundary. A slow compositor never grows a FIFO.
+mod adaptive;
+mod resolve;
 use crate::lang::Text as T;
 use crate::{
     sound::Output,
@@ -259,8 +261,31 @@ impl ImageLayout {
     }
 }
 struct Sample {
-    data: Vec<u8>,
+    buffer: IMFMediaBuffer,
     ms: u64,
+}
+// Keep the decoder's NV12 allocation until presentation, then convert
+// straight into a reusable display buffer without a second full-frame copy.
+impl Sample {
+    fn with_bytes<R>(&self, limit: usize, consume: impl FnOnce(&[u8]) -> R) -> Outcome<R> {
+        unsafe {
+            let mut ptr = null_mut();
+            let mut n = 0;
+            self.buffer
+                .Lock(&mut ptr, None, Some(&mut n))
+                .map_err(|_| DECODE)?;
+            let result = if ptr.is_null() || n == 0 || n as usize > limit {
+                Err(DECODE)
+            } else {
+                Ok(consume(std::slice::from_raw_parts(ptr, n as usize)))
+            };
+            self.buffer.Unlock().map_err(|_| DECODE)?;
+            result
+        }
+    }
+    fn pcm(&self) -> Outcome<Vec<u8>> {
+        self.with_bytes(256 * 1024, |b| b.to_vec())
+    }
 }
 unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
     for _ in 0..64 {
@@ -285,20 +310,8 @@ unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
         }
         let Some(packet) = packet else { continue };
         let buffer = packet.ConvertToContiguousBuffer().map_err(|_| DECODE)?;
-        let mut ptr = null_mut();
-        let mut n = 0;
-        buffer
-            .Lock(&mut ptr, None, Some(&mut n))
-            .map_err(|_| DECODE)?;
-        let limit = if id == AUDIO { 256 * 1024 } else { LIMIT };
-        if ptr.is_null() || n == 0 || n as usize > limit {
-            let _ = buffer.Unlock();
-            return Err(DECODE);
-        }
-        let data = std::slice::from_raw_parts(ptr, n as usize).to_vec();
-        buffer.Unlock().map_err(|_| DECODE)?;
         return Ok(Some(Sample {
-            data,
+            buffer,
             ms: time.max(0) as u64 / 10000,
         }));
     }
@@ -306,17 +319,41 @@ unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
 }
 fn run(worker: &Worker, input: Playback) -> Outcome<()> {
     let mut error = BAD_MEDIA;
-    for source in input.sources {
-        if worker.stopped() {
-            return Ok(());
+    let mut sources = input.sources;
+    let mut manifests = input.manifests;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            if worker.stopped() || !input.public_lookup {
+                break;
+            }
+            let Some(extra) = resolve::lookup(&input.clip.id, worker) else {
+                break;
+            };
+            (sources, manifests) = extra;
         }
-        match try_source(worker, source, input.position, &input.title, input.volume) {
-            Ok(()) => return Ok(()),
-            Err(e) if worker.ready.get() => return Err(e),
-            Err(e) => {
-                #[cfg(test)]
-                println!("PROBE rejected={e:?}");
-                error = e;
+        for source in sources.drain(..) {
+            if worker.stopped() {
+                return Ok(());
+            }
+            match try_source(worker, source, input.position, &input.title, input.volume) {
+                Ok(()) => return Ok(()),
+                Err(e) if worker.ready.get() => return Err(e),
+                Err(e) => {
+                    #[cfg(test)]
+                    println!("PROBE rejected={e:?}");
+                    error = e;
+                }
+            }
+        }
+        for url in manifests.drain(..) {
+            if worker.stopped() {
+                return Ok(());
+            }
+            if adaptive::play(worker, &url, &input.title, input.position).is_ok() {
+                return Ok(());
+            }
+            if worker.ready.get() {
+                return Err(error);
             }
         }
     }
@@ -337,9 +374,14 @@ fn try_source(worker: &Worker, source: Source, from: u64, title: &str, volume: u
     } else if source.video == "https://fixture.googlevideo.com/videoplayback?fixture=clock" {
         if let Ok(revision) = std::env::var("FORTUBE_CLOCK_COMMIT") {
             assert!(revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()));
-            println!("HANDOFF fixture=HTTPS");
+            let name = if std::env::var_os("FORTUBE_ECO_TEST").is_some() {
+                "eco"
+            } else {
+                "clock"
+            };
+            println!("HANDOFF fixture=HTTPS {name}");
             format!(
-                "https://raw.githubusercontent.com/Asta7777777/fortube/{revision}/tests/clock.mp4"
+                "https://raw.githubusercontent.com/Asta7777777/fortube/{revision}/tests/{name}.mp4"
             )
         } else {
             println!("HANDOFF fixture=local");
@@ -516,19 +558,12 @@ impl Pipeline<'_> {
                         if pending_pcm.len() >= 32 {
                             return Err(DECODE);
                         }
-                        pending_pcm.push(a.data);
+                        pending_pcm.push(a.pcm()?);
                     } else if let Some(snd) = &mut self.sound {
-                        snd.push(a.data, self.volume);
+                        snd.push(a.pcm()?, self.volume);
                     }
                 }
                 let (w, h) = (self.image.w as usize, self.image.h as usize);
-                // IMFMediaBuffer::Lock can expose a contiguous copy even when
-                // the negotiated native format has padded scan lines.
-                let pitch = if v.data.len() == w * h * 3 / 2 {
-                    w
-                } else {
-                    self.image.stride as usize
-                };
                 let base = clock.get_or_insert_with(Instant::now);
                 let due =
                     Duration::from_millis(v.ms.saturating_sub(start).min(60 * 60 * 24 * 1000));
@@ -589,12 +624,17 @@ impl Pipeline<'_> {
                     .lock()
                     .map(|mut p| std::mem::take(&mut *p))
                     .unwrap_or_default();
-                let pixels = self
-                    .image
-                    .matrix
-                    .convert(&v.data, w, h, pitch, storage)
+                let pixels = v
+                    .with_bytes(LIMIT, |bytes| {
+                        let pitch = if bytes.len() == w * h * 3 / 2 {
+                            w
+                        } else {
+                            self.image.stride as usize
+                        };
+                        self.image.matrix.convert(bytes, w, h, pitch, storage)
+                    })?
                     .ok_or(DECODE)?;
-                drop(v.data);
+                drop(v.buffer);
                 if !self.worker.ready.get() {
                     if pending_pcm.is_empty() || self.worker.stopped() {
                         return Err(DECODE);
