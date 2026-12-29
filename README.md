@@ -62,6 +62,17 @@ These shortcuts apply to the Rust player. YouTube keeps its own controls in comp
 
 On videos that need YouTube’s own player, ForTube tries a standalone embed in a fresh WebView2 session. Browser playback can still use hundreds of megabytes. The footer includes browser working sets when available. Choose **Unload** to stop playback and close the browser. The process watcher stays available.
 
+### Measured on Windows
+
+| Native playback over HTTPS | Mean working set | Highest sample | WebView2 processes still running |
+| --- | ---: | ---: | ---: |
+| [360p test clip](tests/eco.mp4) | 44.53 MiB | 44.54 MiB | 0 |
+| [720p test clip](tests/clock.mp4) | 60.09 MiB | 61.41 MiB | 0 |
+
+The [3.3.0 Windows run](https://github.com/Asta7777777/fortube/actions/runs/52561969039) sampled the release-mode test process for three seconds per clip after all seven tracked browser processes had exited. These are short H.264 test patterns with silent AAC on a runner without an audio output device. The readings include shared resident pages and exclude startup, GPU memory and the optional lookup. They do not predict memory use for every YouTube video.
+
+The runner did not confirm playback on the public YouTube watch page. Browser measurements are therefore separate. The loaded watch page and standalone embed showed about 561 MiB and 388 MiB respectively, including ForTube and the browser processes. Neither reading represents verified playback. The app adds its own working set to the private working sets of WebView2 processes where available.
+
 ### Compatible videos
 
 The Rust player checks direct MP4 streams up to 720p and 30 fps, including separate AAC tracks. It also tries compatible HLS and DASH manifests through Windows media APIs. Support depends on the codecs installed. Native playback does not sync YouTube watch history. If the embed cannot play a video, choose **Full YouTube** to return to the watch page.
