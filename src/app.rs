@@ -1,6 +1,7 @@
 //! Single top-level window, one EDIT child and an optional video controller.
 //! The watcher has no direct path to process termination.
 mod playback;
+use crate::lang::Text as T;
 use crate::{
     engine::{self, Snapshot, Target, Watch},
     fullscreen::{self, Windowed},
@@ -150,7 +151,7 @@ impl App {
             edit,
             EM_SETCUEBANNER,
             1,
-            w!("Ссылка YouTube или запрос") as isize,
+            wide(T::SearchHint.get()).as_ptr() as isize,
         );
         let tray = with_icon(hwnd, icon, NIM_ADD);
         let mut a = App {
@@ -330,13 +331,13 @@ impl App {
         let menu = CreatePopupMenu();
         let v = &self.v;
         let entries = [
-            (Video, "Видео", !v.tasks),
-            (Tasks, "Процессы", v.tasks),
-            (Unload, "Выгрузить плеер", false),
-            (Pin, "Поверх окон", v.pinned),
-            (Watch, "Следить за Fortnite", v.watching),
-            (Startup, "Запускать в трее с Windows", startup()),
-            (Exit, "Выйти из ForTube", false),
+            (Video, T::Video.get(), !v.tasks),
+            (Tasks, T::Processes.get(), v.tasks),
+            (Unload, T::UnloadPlayer.get(), false),
+            (Pin, T::Pin.get(), v.pinned),
+            (Watch, T::Watch.get(), v.watching),
+            (Startup, T::Startup.get(), startup()),
+            (Exit, T::Exit.get(), false),
         ];
         for (i, (_, label, flag)) in entries.iter().enumerate() {
             if i == 3 || i == 6 {
@@ -421,7 +422,7 @@ impl App {
         if let Some(p) = &self.player {
             if !p.navigate(&url) {
                 self.unload();
-                self.v.problem = "Не удалось открыть ссылку. Попробуй полный режим.".into();
+                self.v.problem = T::OpenError.get().into();
             }
         } else {
             self.next = url;
@@ -471,7 +472,7 @@ impl App {
                 Err(TryRecvError::Disconnected) => {
                     self.scan = None;
                     self.v.scan = false;
-                    self.v.notice = "Не удалось прочитать процессы".into();
+                    self.v.notice = T::ScanError.get().into();
                     self.timers();
                     self.redraw();
                 }
@@ -483,9 +484,9 @@ impl App {
             self.helper = None;
             self.v.busy = false;
             self.v.notice = if code == 0 || code as usize > n + 1 {
-                "Не удалось подтвердить список".into()
+                T::ConfirmError.get().into()
             } else {
-                format!("Завершено процессов   {} из {n}", code - 1)
+                format!("{}   {} {} {n}", T::Stopped.get(), code - 1, T::Of.get())
             };
             self.scan();
         }
@@ -505,7 +506,7 @@ impl App {
         if self.helper.is_none() {
             APPROVED.replace((0, vec![]));
             self.v.busy = false;
-            self.v.notice = "Запрос отменён или нет прав. Ничего не закрыто.".into();
+            self.v.notice = T::Cancelled.get().into();
         }
         self.timers();
     }
@@ -573,7 +574,7 @@ impl App {
                 if !toggle_startup() {
                     MessageBoxW(
                         self.hwnd,
-                        w!("Не удалось изменить автозапуск."),
+                        wide(T::StartupError.get()).as_ptr(),
                         NAME,
                         MB_ICONWARNING,
                     );
@@ -621,7 +622,7 @@ impl App {
                     SetFocus(self.hwnd);
                 } else {
                     if !self.v.active {
-                        self.v.problem = "Введи запрос или ссылку с YouTube".into();
+                        self.v.problem = T::InvalidSearch.get().into();
                     }
                     SetFocus(self.edit);
                 }
@@ -685,7 +686,7 @@ impl App {
                 if !success {
                     MessageBoxW(
                         self.hwnd,
-                        w!("WinGet недоступен. Открой сайт Microsoft и скачай Evergreen Runtime."),
+                        wide(T::WinGetMissing.get()).as_ptr(),
                         NAME,
                         MB_ICONINFORMATION,
                     );
@@ -701,7 +702,12 @@ impl App {
                     SW_SHOWNORMAL,
                 );
                 if (result as isize) <= 32 {
-                    MessageBoxW(self.hwnd,w!("Установи Microsoft Edge WebView2 Runtime через winget install -e --id Microsoft.EdgeWebView2Runtime"),NAME,MB_ICONINFORMATION);
+                    MessageBoxW(
+                        self.hwnd,
+                        wide(T::InstallHelp.get()).as_ptr(),
+                        NAME,
+                        MB_ICONINFORMATION,
+                    );
                 }
             }
             All => {
@@ -747,7 +753,7 @@ impl App {
                 .iter()
                 .any(|r| r.selected && crate::catalog::APPS[r.group].0 == "Epic Games Launcher")
             {
-                "Закрытие Epic может прервать загрузку или запуск игры.".into()
+                T::EpicWarning.get().into()
             } else {
                 String::new()
             };
@@ -924,7 +930,7 @@ impl App {
             }
             player::FAILED if self.player.is_some() => {
                 self.unload();
-                self.v.problem = "Плеер остановился. Открой видео ещё раз.".into();
+                self.v.problem = T::PlayerStopped.get().into();
                 self.redraw();
             }
             player::KEY if self.player.is_none() => {}

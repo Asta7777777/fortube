@@ -197,10 +197,13 @@ pub fn start(parent: RawWindow) -> Option<Receiver<Player>> {
                 }
                 Ok(())
             }));
+        let options = CoreWebView2EnvironmentOptions::default();
+        options.set_language(crate::lang::current().tag().into());
+        let options: ICoreWebView2EnvironmentOptions = options.into();
         CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
             &HSTRING::from(dir.as_os_str()),
-            None,
+            &options,
             &complete,
         )
         .ok()?;

@@ -45,11 +45,11 @@ impl Canvas<'_> {
             83,
             39,
             if v.ended {
-                "Заново"
+                T::Replay.get()
             } else if v.paused {
-                "Играть"
+                T::Play.get()
             } else {
-                "Пауза"
+                T::Pause.get()
             },
             INK,
             LIME,
@@ -72,10 +72,20 @@ impl Canvas<'_> {
             );
             self.button(Louder, w - 322, y, 32, 39, "+", INK, WHITE);
         } else {
-            self.label(w - 410, y, 120, 39, "Без звука", 14, MUTED, 550, DT_CENTER);
+            self.label(
+                w - 410,
+                y,
+                120,
+                39,
+                T::Silent.get(),
+                14,
+                MUTED,
+                550,
+                DT_CENTER,
+            );
         }
-        self.button(Mode, w - 284, y, 134, 39, "Весь YouTube", DARK, WHITE);
-        self.button(Expand, w - 149, y, 149, 39, "На весь экран", INK, LIME);
+        self.button(Mode, w - 284, y, 134, 39, T::FullSite.get(), DARK, WHITE);
+        self.button(Expand, w - 149, y, 149, 39, T::Fullscreen.get(), INK, LIME);
     }
     fn waiting(&mut self) {
         use Action::*;
@@ -87,7 +97,7 @@ impl Canvas<'_> {
             y,
             w - 40,
             25,
-            "ForTube     /     Только видео",
+            T::ModeTitle.get(),
             16,
             LIME,
             650,
@@ -99,9 +109,9 @@ impl Canvas<'_> {
             w - 40,
             54,
             if v.transition {
-                "Закрываю WebView2…"
+                T::Closing.get()
             } else if v.problem.is_empty() {
-                "Открываю видео…"
+                T::Opening.get()
             } else {
                 &v.problem
             },
@@ -116,7 +126,7 @@ impl Canvas<'_> {
             y + 108,
             187,
             45,
-            "Весь YouTube",
+            T::FullSite.get(),
             LIME,
             INK,
         );
@@ -126,7 +136,7 @@ impl Canvas<'_> {
             y + 108,
             149,
             45,
-            "Выгрузить",
+            T::Unload.get(),
             DARK,
             WHITE,
         );

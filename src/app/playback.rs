@@ -103,7 +103,7 @@ impl App {
             self.closing = None;
             self.timers();
             if !done && self.staged.is_some() {
-                self.staged = Some(Err("WebView2 не завершился. Плеер не запущен."));
+                self.staged = Some(Err(T::Timeout));
             }
             if !self.next.is_empty() && self.v.active && !self.v.lite {
                 let url = std::mem::take(&mut self.next);
@@ -130,7 +130,7 @@ impl App {
             }
             Err(reason) => {
                 self.v.loading = false;
-                self.v.problem = reason.into();
+                self.v.problem = reason.get().into();
             }
         }
         self.redraw();
@@ -166,7 +166,7 @@ impl App {
                     self.decoder = None;
                     self.v.frame = None;
                     self.v.loading = false;
-                    self.v.problem = reason.into();
+                    self.v.problem = reason.get().into();
                 }
                 Event::End {
                     audio_packets,
@@ -178,7 +178,7 @@ impl App {
                         self.v.sound = false;
                     }
                     if video_frames == 0 {
-                        self.v.problem = "Нет кадров для воспроизведения.".into();
+                        self.v.problem = T::NoFrames.get().into();
                     }
                 }
             }

@@ -5,6 +5,7 @@ mod catalog;
 mod engine;
 #[cfg(windows)]
 mod fullscreen;
+mod lang;
 #[cfg(windows)]
 mod monitor;
 #[cfg(windows)]

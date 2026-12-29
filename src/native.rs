@@ -1,5 +1,6 @@
 //! Rust playback loop over Windows codec APIs. Only a single pending frame
 //! crosses the worker/UI boundary. A slow compositor never grows a FIFO.
+use crate::lang::Text as T;
 use crate::{
     sound::Output,
     youtube::{self, Outcome, Playback},
@@ -32,10 +33,10 @@ use windows_sys::Win32::{
 pub const WAKE: u32 = WM_APP + 28;
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
-const BAD_MEDIA: &str = "Не удалось открыть поток. Нужен доступный MP4 с кодеком H.264.";
-const DECODE: &str = "Не удалось декодировать видео. Проверь кодеки Windows.";
-const READ: &str = "Поток прервался. Открой видео ещё раз.";
-const SEEK: &str = "Этот поток не поддерживает перемотку.";
+const BAD_MEDIA: T = T::BadMedia;
+const DECODE: T = T::Decode;
+const READ: T = T::Read;
+const SEEK: T = T::Seek;
 const LIMIT: usize = 1920 * 1088 * 4;
 static SESSION: Mutex<()> = Mutex::new(());
 pub enum Command {
@@ -54,7 +55,7 @@ pub enum Event {
         audio_packets: usize,
         video_frames: usize,
     },
-    Failed(&'static str),
+    Failed(T),
 }
 pub struct Frame {
     pub pixels: Vec<u8>,
@@ -218,7 +219,7 @@ impl ImageLayout {
         let size = mt.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| DECODE)?;
         let (w, h) = ((size >> 32) as u32, size as u32);
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 1920 * 1080 {
-            return Err("Выбери видео с разрешением до 1080p.");
+            return Err(T::Resolution);
         }
         let stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w);
         let bt709 = match mt.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or_default() {
@@ -259,7 +260,7 @@ unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
             return Ok(None);
         }
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-            return Err("Формат изменился. Открой видео заново.");
+            return Err(T::Format);
         }
         let Some(packet) = packet else { continue };
         let buffer = packet.ConvertToContiguousBuffer().map_err(|_| DECODE)?;
@@ -319,7 +320,7 @@ fn run(worker: &Worker, input: Playback) -> Outcome<()> {
         let native = video.GetNativeMediaType(VIDEO, 0).map_err(|_| BAD_MEDIA)?;
         if let Ok(wh) = native.GetUINT64(&MF_MT_FRAME_SIZE) {
             if (wh >> 32) * (wh & 0xffff_ffff) > 1920 * 1080 {
-                return Err("Выбери видео с разрешением до 1080p.");
+                return Err(T::Resolution);
             }
         }
         let output =

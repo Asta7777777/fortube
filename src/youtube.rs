@@ -1,8 +1,9 @@
 //! Hand off one existing video, never a browser session. Only unchanged,
 //! directly supplied MP4 URLs are accepted. No signature or DRM handling.
 use crate::engine::Clip;
+use crate::lang::Text as T;
 use serde_json::Value;
-pub type Outcome<T> = Result<T, &'static str>;
+pub type Outcome<T> = Result<T, crate::lang::Text>;
 
 pub struct Source {
     pub video: String,
@@ -15,8 +16,8 @@ pub struct Playback {
     pub volume: u8,
     pub source: Option<Source>,
 }
-const DENIED: &str = "Для этого видео нужен обычный YouTube.";
-const UNAVAILABLE: &str = "YouTube не предоставил совместимый MP4-поток.";
+const DENIED: T = T::Denied;
+const UNAVAILABLE: T = T::NoStream;
 pub const MAX_HEIGHT: u64 = 720;
 
 // A page may navigate during ExecuteScript. Never start a different video or
@@ -29,7 +30,7 @@ pub fn transfer(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback>
         if let Ok(v) = serde_json::from_str::<Value>(response) {
             if let Some(id) = v["videoDetails"]["videoId"].as_str() {
                 if id != clip.id {
-                    return Err("Ролик сменился. Открой его в YouTube ещё раз.");
+                    return Err(T::VideoChanged);
                 }
                 if let Some(t) = v["time"].as_f64().filter(|t| (0.0..86400.0).contains(t)) {
                     clip.start = t as u32;
@@ -90,7 +91,7 @@ fn watch(doc: &str, c: &Clip, max_height: u64) -> Outcome<Source> {
                 .or_else(|| tail.strip_prefix("\"] ="))?;
             object(rest)
         })
-        .ok_or("YouTube не открыл видео. Возможно, требуется вход или согласие.")?;
+        .ok_or(T::Consent)?;
     supplied(&v, c, max_height)
 }
 fn supplied(v: &Value, c: &Clip, max_height: u64) -> Outcome<Source> {
@@ -185,11 +186,11 @@ fn fetch(path: &str) -> Outcome<String> {
             }
         }
     }
-    const NETWORK: &str = "Не удалось подключиться к YouTube. Проверь интернет.";
+    const NETWORK: T = T::Network;
     const LIMIT: usize = 6 * 1024 * 1024;
     unsafe {
         let sess = H(WinHttpOpen(
-            w!("ForTube/3.0 (Windows)"),
+            w!("ForTube/3.1 (Windows)"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -251,7 +252,7 @@ fn fetch(path: &str) -> Outcome<String> {
                 break;
             }
             if out.len() + used as usize > LIMIT {
-                return Err("Слишком большой ответ YouTube.");
+                return Err(T::ResponseLimit);
             }
             out.extend_from_slice(&buf[..used as usize]);
         }

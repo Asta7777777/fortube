@@ -1,6 +1,7 @@
 //! Native, DPI-aware views. Each drawing pass produces the hit map used by
 //! the window. No browser, HTML, GPU surface or animation loop for these views.
 mod playback;
+use crate::lang::Text as T;
 use crate::{catalog::APPS, engine::*, monitor::wide};
 pub use playback::{picture, playback};
 #[cfg(test)]
@@ -107,9 +108,13 @@ pub fn rgb(c: u32) -> u32 {
 }
 fn ram(n: u64) -> String {
     if n >= 1024 * MB {
-        format!("{:.2} ГБ", n as f64 / (1024 * MB) as f64).replace('.', ",")
+        crate::lang::decimal(format!(
+            "{:.2} {}",
+            n as f64 / (1024 * MB) as f64,
+            T::Gb.get()
+        ))
     } else {
-        format!("{} МБ", n.div_ceil(MB))
+        format!("{} {}", n.div_ceil(MB), T::Mb.get())
     }
 }
 // Compare what is actually displayed. Byte-level working set changes
@@ -154,7 +159,7 @@ pub fn paint_meter(dc: HDC, width: i32, dpi: i32, v: &View, dirty: RECT) -> bool
     true
 }
 fn rate(r: Option<f64>) -> String {
-    r.map(|n| format!("{n:.1}%").replace('.', ","))
+    r.map(|n| crate::lang::decimal(format!("{n:.1}%")))
         .unwrap_or_else(|| "—".into())
 }
 struct Canvas<'a> {
@@ -281,7 +286,7 @@ impl Canvas<'_> {
                 0,
                 w - 470,
                 56,
-                "Сначала открой видео на YouTube",
+                T::OpenFirst.get(),
                 14,
                 LIME,
                 600,
@@ -292,18 +297,23 @@ impl Canvas<'_> {
         let status = if v.lite && !v.transition {
             "Rust".into()
         } else if v.loading {
-            "Запуск…".into()
+            T::Starting.get().into()
         } else if v.active {
             v.runtime.map(ram).unwrap_or_else(|| "…".into())
         } else {
-            "выгружен".into()
+            T::Unloaded.get().into()
         };
         self.label(
             402,
             0,
             w - 470,
             56,
-            &format!("ForTube  {}    /    Плеер  {}", ram(v.native), status),
+            &format!(
+                "ForTube  {}    /    {}  {}",
+                ram(v.native),
+                T::Player.get(),
+                status
+            ),
             14,
             0xd4d3e6,
             500,
@@ -332,8 +342,8 @@ impl Canvas<'_> {
         self.poly(&[(45, 34), (45, 43), (54, 38)], WHITE);
         self.label(69, 0, 104, 55, "ForTube", 22, WHITE, 750, 0);
         for (x, a, t, on, len) in [
-            (182, Video, "Видео", !v.tasks, 92),
-            (278, Tasks, "Процессы", v.tasks, 120),
+            (182, Video, T::Video.get(), !v.tasks, 92),
+            (278, Tasks, T::Processes.get(), v.tasks, 120),
         ] {
             if self.hit(a, x, 0, len, 56) {
                 self.fill(x, 0, len, 56, DARK);
@@ -363,9 +373,9 @@ impl Canvas<'_> {
             self.fill(0, 56, w, 50, 0xe9e9ef);
             self.button(Back, 8, 62, 46, 38, "←", PAPER, INK);
             self.fill(60, 62, w - 367, 38, WHITE);
-            self.button(Search, w - 377, 62, 70, 38, "Найти", PLUM, WHITE);
-            self.button(Mode, w - 300, 62, 154, 38, "Только видео", PAPER, INK);
-            self.button(Unload, w - 139, 62, 131, 38, "Выгрузить", INK, WHITE);
+            self.button(Search, w - 377, 62, 70, 38, T::Search.get(), PLUM, WHITE);
+            self.button(Mode, w - 300, 62, 154, 38, T::OnlyVideo.get(), PAPER, INK);
+            self.button(Unload, w - 139, 62, 131, 38, T::Unload.get(), INK, WHITE);
             if v.loading || !v.problem.is_empty() {
                 self.label(
                     20,
@@ -373,7 +383,7 @@ impl Canvas<'_> {
                     w - 40,
                     60,
                     if v.problem.is_empty() {
-                        "Открываю плеер…"
+                        T::Loading.get()
                     } else {
                         &v.problem
                     },
@@ -395,55 +405,16 @@ impl Canvas<'_> {
         }
         self.poly(&[(w - 148, 82), (w - 148, 181), (w - 61, 131)], LIME);
         self.poly(&[(w - 175, 102), (w - 175, 161), (w - 122, 131)], INK);
-        self.label(37, 76, w - 220, 72, "Что смотрим?", 46, WHITE, 740, 0);
-        self.label(
-            40,
-            146,
-            w - 225,
-            34,
-            "Вставь ссылку на видео или введи запрос для поиска",
-            18,
-            WHITE,
-            400,
-            0,
-        );
+        self.label(37, 76, w - 220, 72, T::Title.get(), 46, WHITE, 740, 0);
+        self.label(40, 146, w - 225, 34, T::Prompt.get(), 18, WHITE, 400, 0);
         self.fill(39, 207, w - 212, 61, WHITE);
-        self.button(Search, w - 172, 207, 133, 61, "Найти  →", LIME, INK);
+        self.button(Search, w - 172, 207, 133, 61, T::Submit.get(), LIME, INK);
         self.fill(39, 268, w - 78, 7, 0x382bb8);
         if v.missing {
-            self.label(
-                39,
-                296,
-                w - 78,
-                46,
-                "Не удалось открыть WebView2",
-                24,
-                INK,
-                700,
-                0,
-            );
-            self.label(
-                39,
-                345,
-                w - 78,
-                38,
-                "Установи или восстанови WebView2 Runtime и повтори запуск видео.",
-                17,
-                MUTED,
-                400,
-                0,
-            );
-            self.button(
-                Package,
-                39,
-                400,
-                300,
-                49,
-                "Установить через WinGet",
-                PLUM,
-                WHITE,
-            );
-            self.button(Install, 357, 400, 240, 49, "Сайт Microsoft  ↗", PLUM, WHITE);
+            self.label(39, 296, w - 78, 46, T::WebError.get(), 24, INK, 700, 0);
+            self.label(39, 345, w - 78, 38, T::WebHelp.get(), 17, MUTED, 400, 0);
+            self.button(Package, 39, 400, 300, 49, T::Install.get(), PLUM, WHITE);
+            self.button(Install, 357, 400, 240, 49, T::Website.get(), PLUM, WHITE);
         } else {
             self.label(
                 40,
@@ -451,7 +422,7 @@ impl Canvas<'_> {
                 w - 80,
                 36,
                 if v.problem.is_empty() {
-                    "БЫСТРЫЙ ДОСТУП"
+                    T::Shortcuts.get()
                 } else {
                     &v.problem
                 },
@@ -461,14 +432,9 @@ impl Canvas<'_> {
                 0,
             );
             for (i, (a, name, desc, c)) in [
-                (Home, "Главная YouTube", "Лента и вход в аккаунт", 0xf8314a),
-                (Subs, "Подписки", "Новые видео каналов", PLUM),
-                (
-                    Mode,
-                    "Только видео",
-                    "Сначала выбери ролик на YouTube",
-                    0x007564,
-                ),
+                (Home, T::Home.get(), T::Feed.get(), 0xf8314a),
+                (Subs, T::Subscriptions.get(), T::NewVideos.get(), PLUM),
+                (Mode, T::OnlyVideo.get(), T::PickFirst.get(), 0x007564),
             ]
             .into_iter()
             .enumerate()
@@ -517,7 +483,8 @@ impl Canvas<'_> {
                     w - 78,
                     39,
                     &format!(
-                        "▶    Снова открыть   ·   {}    /    {}:{:02}",
+                        "▶    {}   ·   {}    /    {}:{:02}",
+                        T::Reopen.get(),
                         v.titles
                             .iter()
                             .find(|(id, _)| id == &c.id)
@@ -540,25 +507,16 @@ impl Canvas<'_> {
             w - 300,
             50,
             if v.watching {
-                "Слежу за запуском Fortnite"
+                T::Watching.get()
             } else {
-                "Отслеживание Fortnite выключено"
+                T::WatchOff.get()
             },
             15,
             WHITE,
             500,
             0,
         );
-        self.button(
-            Tasks,
-            w - 250,
-            h - 50,
-            250,
-            50,
-            "Проверить процессы  →",
-            INK,
-            LIME,
-        );
+        self.button(Tasks, w - 250, h - 50, 250, 50, T::Review.get(), INK, LIME);
     }
     fn circle(&self, x: i32, y: i32, r: i32, c: u32) {
         unsafe {
@@ -746,27 +704,17 @@ impl Canvas<'_> {
             w - 320,
             49,
             if v.game {
-                "Fortnite запущен"
+                T::Game.get()
             } else {
-                "Фоновые процессы"
+                T::Background.get()
             },
             31,
             WHITE,
             750,
             0,
         );
-        self.label(
-            30,
-            116,
-            w - 325,
-            30,
-            "Выбери, что закрыть перед игрой",
-            17,
-            WHITE,
-            400,
-            0,
-        );
-        self.label(w - 262, 67, 140, 34, "ПАМЯТЬ", 13, WHITE, 700, 0);
+        self.label(30, 116, w - 325, 30, T::Choose.get(), 17, WHITE, 400, 0);
+        self.label(w - 262, 67, 140, 34, T::Memory.get(), 13, WHITE, 700, 0);
         self.label(
             w - 115,
             65,
@@ -801,9 +749,9 @@ impl Canvas<'_> {
             240,
             31,
             &if s.total > 0 {
-                format!("Доступно {}", ram(s.free))
+                format!("{} {}", T::Available.get(), ram(s.free))
             } else {
-                "Проверка…".into()
+                T::Checking.get().into()
             },
             15,
             WHITE,
@@ -820,7 +768,7 @@ impl Canvas<'_> {
             162,
             250,
             41,
-            &format!("ПРИЛОЖЕНИЕ    /    {n}"),
+            &format!("{}    /    {n}", T::Apps.get()),
             13,
             MUTED,
             700,
@@ -907,9 +855,9 @@ impl Canvas<'_> {
                 w - 48,
                 h - 303,
                 if v.scan {
-                    "Измеряю нагрузку…"
+                    T::Sampling.get()
                 } else {
-                    "Подходящих фоновых программ нет"
+                    T::Empty.get()
                 },
                 20,
                 MUTED,
@@ -937,9 +885,9 @@ impl Canvas<'_> {
             w - 200,
             32,
             if v.scan {
-                "Измеряю нагрузку…"
+                T::Sampling.get()
             } else if v.notice.is_empty() {
-                "Снимок нагрузки   /   Щёлкни по RAM, CPU или GPU для сортировки"
+                T::SortHint.get()
             } else {
                 &v.notice
             },
@@ -954,7 +902,7 @@ impl Canvas<'_> {
             h - 90,
             173,
             32,
-            "Обновить    F5",
+            T::Refresh.get(),
             0xeeeeef,
             PLUM,
         );
@@ -970,7 +918,7 @@ impl Canvas<'_> {
             h - 57,
             w - 365,
             31,
-            &format!("Выбрано   {selected}     /     {}", ram(sum)),
+            &format!("{}   {selected}     /     {}", T::Selected.get(), ram(sum)),
             18,
             WHITE,
             700,
@@ -981,15 +929,15 @@ impl Canvas<'_> {
             h - 30,
             w - 365,
             26,
-            "Несохранённые данные могут пропасть",
+            T::Warning.get(),
             14,
             0xc3c3cf,
             400,
             0,
         );
-        self.button(Skip, w - 327, h - 51, 137, 44, "Пропустить", INK, WHITE);
+        self.button(Skip, w - 327, h - 51, 137, 44, T::Skip.get(), INK, WHITE);
         if selected > 0 && !v.scan && !v.busy {
-            self.button(Stop, w - 182, h - 51, 160, 44, "Завершить", LIME, INK);
+            self.button(Stop, w - 182, h - 51, 160, 44, T::Stop.get(), LIME, INK);
         } else {
             self.fill(w - 182, h - 51, 160, 44, DARK);
             self.label(
@@ -998,9 +946,9 @@ impl Canvas<'_> {
                 160,
                 44,
                 if v.busy {
-                    "Завершаю…"
+                    T::Stopping.get()
                 } else {
-                    "Завершить"
+                    T::Stop.get()
                 },
                 16,
                 0xa9a9ba,
@@ -1055,6 +1003,7 @@ pub unsafe fn paint(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map
 }
 #[cfg(test)]
 pub unsafe fn test_video(v: &View) {
+    crate::lang::set_for_test(crate::lang::Language::English);
     std::fs::create_dir_all("out").unwrap();
     let (w, h, dpi) = (1075, 815, 120);
     let mut info = BITMAPINFO::default();
@@ -1130,6 +1079,7 @@ mod tests {
     }
     #[test]
     fn capture_views() {
+        crate::lang::set_for_test(crate::lang::Language::English);
         unsafe {
             std::fs::create_dir_all("out").unwrap();
             let mut v = View {
@@ -1198,7 +1148,7 @@ mod tests {
                         y,
                         width,
                         height,
-                        "Ссылка YouTube или запрос",
+                        T::SearchHint.get(),
                         18,
                         MUTED,
                         400,
