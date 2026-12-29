@@ -71,7 +71,19 @@ Rust and Win32 handle the interface. One on-demand WebView2 controller hosts You
 - Fullscreen skips process memory queries for the toolbar. In a window, the meter only repaints when the displayed values change.
 - With game detection off, the status timer stops in fullscreen, in the tray and while minimized. The active watcher checks process names in place without building hundreds of strings.
 
-The 50–100 MiB target for active playback remains unverified. A full YouTube page can use hundreds of megabytes. For an example, see the Windows measurements in the [build logs](https://github.com/Asta7777777/fortube/actions/workflows/windows.yml). `WINDOW` records the release executable’s working set four seconds after launch. `HOME_VIEW` records the test host and the separate player processes a few seconds after the player starts. The meter uses private working sets when available and falls back to working sets, which can count shared pages more than once.
+### What we measured
+
+The [2.1.0 Windows run](https://github.com/Asta7777777/fortube/actions/runs/52506829221) passed 14 tests. The release executable is **545 KiB**. These measurements come from a hosted Windows Server 2022 machine with a fresh profile.
+
+| Stage | Native process | Player processes |
+| --- | ---: | ---: |
+| Release EXE, four seconds after launch | 13.7 MiB | None |
+| YouTube Home in the test host | 24.3 MiB | 532.4 MiB |
+| Embedded player showing YouTube’s sign-in challenge | 26.2 MiB | 354.7 MiB |
+
+YouTube asked the runner to sign in before playback. **Active playback memory remains unmeasured.** The 50–100 MiB target is unverified. A separate local video element inside an iframe exercised fullscreen twice, filling the entire 1024 × 768 test monitor. Both the player exit and Esc restored the previous window.
+
+The release launch figure is the Windows working set. The test host uses the app’s meter, which reads private working sets when available and falls back to working sets. Shared pages may be counted more than once. Actual usage varies with the video, drivers, system and runtime.
 
 **Compare on your PC.** Play the same video at the same resolution for a minute in each mode. Check both memory counters in the header. Switching tabs keeps the player alive. **Unload** closes it.
 
