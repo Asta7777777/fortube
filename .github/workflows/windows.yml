@@ -2,7 +2,7 @@ name: ForTube for Windows
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'assets/**', 'Cargo.*', '.cargo/config.toml', 'build.rs', '.github/workflows/windows.yml', 'docs/releases/**']
+    paths: ['installer/**', 'src/**', 'tests/**', 'assets/**', 'Cargo.*', '.cargo/config.toml', 'build.rs', '.github/workflows/windows.yml', 'docs/releases/**']
   pull_request:
   workflow_dispatch:
 
@@ -30,13 +30,6 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           cargo build --locked --release
           if ($LASTEXITCODE) { exit 1 }
-      - name: Check Windows media codecs
-        shell: pwsh
-        run: |
-          if (!(Test-Path "$env:SystemRoot\System32\mfreadwrite.dll")) {
-            Install-WindowsFeature Server-Media-Foundation
-          }
-          if (!(Test-Path "$env:SystemRoot\System32\mfreadwrite.dll")) { throw 'Media Foundation unavailable' }
       - name: Ensure the official WebView2 Runtime is available for tests
         shell: pwsh
         run: |
@@ -48,14 +41,7 @@ jobs:
             if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') { throw 'Unexpected installer signature' }
             Start-Process $setup -ArgumentList '/silent','/install' -Wait
           }
-      - name: Prepare the optional public metadata helper
-        shell: pwsh
-        run: |
-          $bin = Join-Path $env:RUNNER_TEMP yt-dlp.exe
-          Invoke-WebRequest 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe' -OutFile $bin -MaximumRetryCount 2
-          if ((Get-FileHash $bin).Hash -ne '4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6') { throw 'Incorrect release digest' }
-          "FORTUBE_RESOLVER_TEST=$bin" >> $env:GITHUB_ENV
-      - name: Verify the web to Rust handoff, fullscreen, profile and process review
+      - name: Verify in-place video playback, fullscreen and process review
         shell: pwsh
         env:
           FORTUBE_VIDEO_CHECK: '1'
@@ -64,21 +50,10 @@ jobs:
         run: |
           cargo test --locked --release -- --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit 1 }
-      - name: Check the Russian UI and measure 720p and 360p playback over HTTPS
-        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[stream-check]')
-        shell: pwsh
-        env:
-          FORTUBE_VIDEO_CHECK: '1'
-          FORTUBE_CLOCK_COMMIT: ${{ github.sha }}
-        run: |
-          cargo test --locked --release --bin ForTube app::tests::one_window_lifecycle -- --exact --test-threads=1 --nocapture
-          if ($LASTEXITCODE) { exit 1 }
-          $env:FORTUBE_ECO_TEST = '1'
-          cargo test --locked --release --bin ForTube app::tests::one_window_lifecycle -- --exact --test-threads=1 --nocapture
-          if ($LASTEXITCODE) { exit 1 }
       - name: Smoke test the shipped executable
         shell: pwsh
         run: |
+          New-Item out -ItemType Directory -Force | Out-Null
           Copy-Item target/release/ForTube.exe out/
           $exe = (Resolve-Path out/ForTube.exe).Path
           $p = Start-Process $exe -ArgumentList '--review' -PassThru
@@ -109,36 +84,76 @@ jobs:
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ForTube.exe" | Set-Content out/SHA256SUMS.txt -Encoding ascii
           Write-Host "SHA256=$hash"
-      - name: Package the portable edition with the unmodified helper and its sources
+      - name: Compile the bilingual per-user installer
         shell: pwsh
         run: |
-          $dir = 'portable/ForTube-tools'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item out/ForTube.exe portable/
-          Copy-Item $env:FORTUBE_RESOLVER_TEST "$dir/yt-dlp.exe"
-          Invoke-WebRequest 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.tar.gz' -OutFile "$dir/yt-dlp.tar.gz" -MaximumRetryCount 2
-          if ((Get-FileHash "$dir/yt-dlp.tar.gz").Hash -ne '8376e3b29d340851a8e17fe1d061dc78c9e9ff137f0e3bc21581105039acec25') { throw 'Incorrect source digest' }
-          foreach ($doc in @('LICENSE','THIRD_PARTY_LICENSES.txt')) {
-            Invoke-WebRequest "https://raw.githubusercontent.com/yt-dlp/yt-dlp/86991dfea6bcfd83eb25c29579026f60460aed13/$doc" -OutFile "$dir/$doc" -MaximumRetryCount 2
+          $env:APP_VERSION = (Get-Content Cargo.toml | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
+          "APP_VERSION=$env:APP_VERSION" >> $env:GITHUB_ENV
+          New-Item payload -ItemType Directory -Force | Out-Null
+          Copy-Item out/ForTube.exe payload/
+          $iscc = Join-Path "${env:ProgramFiles(x86)}" 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          foreach ($file in Get-ChildItem installer/terms-*.txt) {
+            $body = Get-Content $file.FullName -Raw -Encoding utf8
+            Set-Content $file.FullName ($body -replace '\r?\n', [Environment]::NewLine) -Encoding utf8BOM
           }
-          Copy-Item docs/portable.txt portable/README.txt
-          Compress-Archive -Path portable/* -DestinationPath out/ForTube-portable.zip -CompressionLevel Fastest
-          $zip = (Get-FileHash out/ForTube-portable.zip).Hash.ToLowerInvariant()
-          "$zip  ForTube-portable.zip" | Add-Content out/SHA256SUMS.txt -Encoding ascii
-          Expand-Archive out/ForTube-portable.zip -DestinationPath check
-          if ((Get-FileHash check/ForTube.exe).Hash -ne (Get-FileHash out/ForTube.exe).Hash) { throw 'Portable build mismatch' }
-          if ((Get-FileHash check/ForTube-tools/yt-dlp.exe).Hash -ne (Get-FileHash $env:FORTUBE_RESOLVER_TEST).Hash) { throw 'Portable helper mismatch' }
+          & $iscc "/DAppVersion=$env:APP_VERSION" installer/ForTube.iss
+          if ($LASTEXITCODE) { throw 'Compilation failed' }
+      - name: Install, check shortcuts, launch, upgrade and uninstall
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path 'out/ForTube-Setup.exe').Path
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\ForTube'
+          $exe = Join-Path $dir 'ForTube.exe'
+          $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'ForTube.lnk'
+          $desk = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'ForTube.lnk'
+          $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.asta7777777.fortube_is1'
+          $autorun = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if (Test-Path $dir) { throw 'Expected a clean runner' }
+          function Invoke-Wizard($file, $opts) {
+            $proc = Start-Process $file -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $opts" -PassThru -Wait
+            if ($proc.ExitCode -ne 0) { throw "Wizard failed $($proc.ExitCode)" }
+          }
+          Invoke-Wizard $setup '/LANG=en /TASKS=desktopicon'
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($link in @($start,$desk)) {
+            if (!(Test-Path $link) -or $shell.CreateShortcut($link).TargetPath -ne $exe) { throw "Wrong link $link" }
+          }
+          if ((Get-ItemProperty $reg).DisplayVersion -ne $env:APP_VERSION) { throw 'Missing uninstall registration' }
+          foreach ($name in @('ForTube.exe')) {
+            if ((Get-FileHash "$dir\$name").Hash -ne (Get-FileHash "payload\$name").Hash) { throw 'Installed file mismatch' }
+          }
+          $p = Start-Process $exe -ArgumentList '--review' -PassThru
+          try {
+            Start-Sleep 4
+            $p.Refresh()
+            if ($p.HasExited -or $p.MainWindowTitle -ne 'ForTube') { throw 'No application window' }
+          } finally {
+            if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
+          }
+          if (!(Test-Path $autorun)) { New-Item $autorun -Force | Out-Null }
+          Set-ItemProperty $autorun ForTube '"D:\Old\ForTube.exe" --watch'
+          Invoke-Wizard $setup '/LANG=ru /TASKS=desktopicon'
+          if ((Get-ItemProperty $autorun).ForTube -ne ('"' + $exe + '" --watch')) { throw 'Startup migration failed' }
+          Invoke-Wizard "$dir\unins000.exe" ''
+          Start-Sleep 2
+          foreach ($file in @($exe,$start,$desk,$reg,"$dir\ForTube-tools\yt-dlp.exe")) {
+            if (Test-Path $file) { throw "Not removed $file" }
+          }
+          if ((Get-ItemProperty $autorun).ForTube) { throw 'Stale startup command' }
+          $sha = (Get-FileHash $setup).Hash.ToLowerInvariant()
+          "$sha  ForTube-Setup.exe" | Set-Content out/ForTube-Setup.exe.sha256 -Encoding ascii
+          "SETUP installed=ok menu=ok desktop=ok launch=ok upgrade=ok uninstall=ok SHA256=$sha"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ForTube-windows-x64
           path: |
             out/ForTube.exe
-            out/ForTube-portable.zip
+            out/ForTube-Setup.exe
+            out/ForTube-Setup.exe.sha256
             out/SHA256SUMS.txt
             out/preview.png
             out/start.png
-            out/playing.png
-            out/embed-test.png
           if-no-files-found: error
           retention-days: 10
 
@@ -172,12 +187,12 @@ jobs:
             echo "v$version has already shipped. Keeping existing assets."
             exit 0
           fi
-          (cd out && sha256sum --check SHA256SUMS.txt)
-          gh release create "v$version" out/ForTube.exe out/ForTube-portable.zip out/SHA256SUMS.txt \
+          (cd out && sha256sum --check ForTube-Setup.exe.sha256)
+          gh release create "v$version" out/ForTube-Setup.exe out/ForTube-Setup.exe.sha256 \
             --target "$GITHUB_SHA" --title "ForTube $version · Windows x64" \
             --notes-file "docs/releases/$version.md" --latest
-          gh release download "v$version" --dir published --pattern ForTube.exe --pattern ForTube-portable.zip --pattern SHA256SUMS.txt
-          (cd published && sha256sum --check SHA256SUMS.txt)
-          cmp out/ForTube.exe published/ForTube.exe
+          gh release download "v$version" --dir published --pattern 'ForTube-Setup.exe*'
+          (cd published && sha256sum --check ForTube-Setup.exe.sha256)
+          cmp out/ForTube-Setup.exe published/ForTube-Setup.exe
           gh release view "v$version" --json url,isDraft,tagName,assets --jq '{url,isDraft,tagName,files:[.assets[]|{name,size,digest}]}'
           gh release list --limit 5 --json tagName,isLatest

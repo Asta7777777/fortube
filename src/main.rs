@@ -9,17 +9,11 @@ mod lang;
 #[cfg(windows)]
 mod monitor;
 #[cfg(windows)]
-mod native;
-#[cfg(windows)]
-mod network;
-#[cfg(windows)]
 mod paint;
-mod pixels;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]
-mod sound;
-mod youtube;
+mod update;
 
 #[cfg(windows)]
 fn main() {

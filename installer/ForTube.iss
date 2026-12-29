@@ -34,7 +34,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\payload\ForTube.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\payload\ForTube-tools\*"; DestDir: "{app}\ForTube-tools"; Flags: ignoreversion recursesubdirs
+[InstallDelete]
+Type: files; Name: "{app}\ForTube-tools\yt-dlp.exe"
+Type: files; Name: "{app}\ForTube-tools\yt-dlp.tar.gz"
+Type: files; Name: "{app}\ForTube-tools\LICENSE"
+Type: files; Name: "{app}\ForTube-tools\THIRD_PARTY_LICENSES.txt"
+Type: dirifempty; Name: "{app}\ForTube-tools"
 
 [Icons]
 Name: "{userprograms}\ForTube"; Filename: "{app}\ForTube.exe"; WorkingDir: "{app}"
@@ -43,7 +48,14 @@ Name: "{userdesktop}\ForTube"; Filename: "{app}\ForTube.exe"; WorkingDir: "{app}
 [Run]
 Filename: "{app}\ForTube.exe"; Description: "{cm:LaunchProgram,ForTube}"; Flags: nowait postinstall skipifsilent
 
+Filename: "{app}\ForTube.exe"; Parameters: "--watch"; Check: ResumeTray; Flags: nowait
+
 [Code]
+function ResumeTray(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RETRAY|0}') = '1');
+end;
+
 const
   RunPath = 'Software\Microsoft\Windows\CurrentVersion\Run';
 

@@ -3,7 +3,7 @@
 mod compact;
 mod handoff;
 use crate::{engine, monitor};
-pub use handoff::{Capture, Closing};
+pub use handoff::Closing;
 use std::{
     cell::Cell,
     sync::mpsc::{self, Receiver},
@@ -28,64 +28,14 @@ pub const KEY: u32 = WM_APP + 23;
 pub const NAVIGATED: u32 = WM_APP + 25;
 pub const FAILED: u32 = WM_APP + 24;
 
-// WebView2 serves this document from memory. It gives the official IFrame
-// player a real embedding context. The virtual host is our manifest App ID.
-// No HTTP listener, user data or files on disk.
+#[cfg(test)]
 const ORIGIN: &str = "https://io.github.asta7777777.fortube";
-const EMBEDS: &str = "https://www.youtube.com/embed/";
-fn frame_url(url: &str) -> String {
-    #[cfg(test)]
-    if url.starts_with("https://www.youtube.com/watch?v=ForTube_000&") {
-        return TEST_URL.to_owned();
-    }
-    match url.strip_prefix(EMBEDS) {
-        Some(rest) => format!("{ORIGIN}/embed/{rest}"),
-        None => url.to_owned(),
-    }
-}
 fn canonical(url: &str) -> String {
-    match url
-        .strip_prefix(ORIGIN)
-        .and_then(|s| s.strip_prefix("/embed/"))
-    {
-        Some(rest) => format!("{EMBEDS}{rest}"),
-        None => url.to_owned(),
+    #[cfg(test)]
+    if url == TEST_URL {
+        return "https://www.youtube.com/embed/ForTube_000".into();
     }
-}
-fn frame_page(url: &str) -> Option<String> {
-    // Build the markup exclusively from a validated ID and bounded integer.
-    let safe = engine::clip(&canonical(url))?;
-    let mut embed = safe.url(true).replace('&', "&amp;");
-    if url.contains("autoplay=0") {
-        embed = embed.replace("autoplay=1", "autoplay=0");
-    }
-    let volume = url
-        .split('&')
-        .find_map(|s| s.strip_prefix("volume="))
-        .and_then(|s| s.parse::<u8>().ok())
-        .filter(|v| *v <= 100)
-        .unwrap_or(80);
-    Some(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<style>html,body,iframe{{margin:0;width:100%;height:100%;border:0;display:block;background:#101014;overflow:hidden}}</style></head>
-<body><iframe id="clip" title="YouTube" src="{embed}&amp;origin={ORIGIN}&amp;enablejsapi=1" referrerpolicy="strict-origin-when-cross-origin"
-allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" allowfullscreen></iframe>
-<script>
-function onYouTubeIframeAPIReady(){{
-    new YT.Player('clip',{{events:{{onReady:function(e){{
-        const p=e.target;
-        p.setVolume({volume});
-        if({volume}===0)p.mute();
-        let last=-1;
-        setInterval(()=>{{
-            const sec=Math.floor(p.getCurrentTime());
-            if(sec!==last&&sec>=0&&sec<86400){{last=sec;document.title='ForTubePosition='+sec;}}
-        }},1000);
-    }}}}}});
-}}
-</script><script src="https://www.youtube.com/iframe_api"></script></body></html>"#
-    ))
+    url.to_string()
 }
 #[cfg(test)]
 const TEST_URL: &str = "https://io.github.asta7777777.fortube/embed/ForTube_000";
@@ -108,23 +58,24 @@ function ready(frame) {
 }
 </script>
 <body style="margin:0">
-<div id="movie_player"></div>
+<div id="movie_player"></div><ytd-watch-flexy><div id="secondary"><img src="data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs="></div></ytd-watch-flexy>
 <script>
 const fixture = document.getElementById("movie_player");
+const samples = document.createElement('canvas');
+samples.width=480; samples.height=270;
+const brush=samples.getContext('2d');
+for(let i=0;i<24;i++){
+    brush.fillStyle='hsl('+(i*15)+' 70% 50%)';brush.fillRect(0,0,480,270);
+    const img = new Image(160,90);
+    img.src=samples.toDataURL('image/jpeg');
+    document.getElementById('secondary').append(img);
+    img.decode();
+}
 fixture.getVideoData = () => ({video_id: 'ForTube_000'});
 fixture.getCurrentTime = () => 2.3;
 const visits=Number(localStorage.getItem('testVisits') || 0) + 1;
 localStorage.setItem('testVisits',visits);
-const track = name => ({url:'https://fixture.googlevideo.com/videoplayback?fixture='+name,height:720,
-    mimeType:'video/mp4; codecs="avc1, mp4a"'});
-window.variant = visits===1?'retry':'restricted';
-fixture.getPlayerResponse = () => ({
-    videoDetails:{videoId:'ForTube_000',title:'ForTube   /   720p'},
-    playabilityStatus:{status:window.variant==='restricted'?'LOGIN_REQUIRED':'OK'},
-    streamingData:{formats:window.variant==='retry'?[track('missing'),track('clock')]:
-        window.variant==='missing'?[track('missing')]:[]}
-});
-if(visits>1){
+{
     const src=document.createElement('canvas'), ctx=src.getContext('2d');
     const video=document.createElement('video');
     video.className='html5-main-video';video.autoplay=true;video.muted=true;
@@ -137,6 +88,7 @@ if(visits>1){
  onload="ready(this)"
  srcdoc="<body style='margin:0'><video muted style='width:100vw;height:100vh'></video></body>"></iframe>"#;
 
+#[cfg(test)]
 unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> Result<()> {
     use windows::Win32::System::Com::IStream;
     use windows_sys::Win32::UI::Shell::SHCreateMemStream;
@@ -152,47 +104,30 @@ unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> 
             let mut uri = PWSTR::null();
             args.Request()?.Uri(&mut uri)?;
             let url = take_pwstr(uri);
-            let page = frame_page(&url).unwrap_or_default();
-            let headers = w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://www.youtube.com https://s.ytimg.com; frame-ancestors 'none'\r\n");
-            #[cfg(test)]
-            let (page, headers) = if url == TEST_URL {
-                println!("FULLSCREEN serving local iframe");
-                (TEST_DOCUMENT.to_owned(), w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"))
-            } else if url.starts_with(&format!("{TEST_URL}?")) {
-                let body=r#"<!DOCTYPE html><body style="margin:0"><iframe allowfullscreen style="border:0;width:100vw;height:100vh" srcdoc="&lt;video muted&gt;&lt;/video&gt;"></iframe><script>document.title='ForTube light fixture'</script>"#;
-                (body.into(),w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"))
-            } else {
-                (page, headers)
-            };
+            let page = if url == TEST_URL { TEST_DOCUMENT } else { "" };
+            let headers = w!("Content-Type: text/html; charset=utf-8");
             let response = if page.is_empty() {
-                context.CreateWebResourceResponse(None,404,w!("Not Found"),w!("Cache-Control: no-store"))?
+                context.CreateWebResourceResponse(
+                    None,
+                    404,
+                    w!("Not Found"),
+                    w!("Cache-Control: no-store"),
+                )?
             } else {
-                let raw = SHCreateMemStream(page.as_ptr(),page.len() as u32);
+                let raw = SHCreateMemStream(page.as_ptr(), page.len() as u32);
                 if raw.is_null() {
-                    return Err(windows_core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+                    return Err(windows_core::Error::from(
+                        windows::Win32::Foundation::E_OUTOFMEMORY,
+                    ));
                 }
-                let data=IStream::from_raw(raw);
-                context.CreateWebResourceResponse(&data,200,w!("OK"),headers)?
+                let data = IStream::from_raw(raw);
+                context.CreateWebResourceResponse(&data, 200, w!("OK"), headers)?
             };
             args.SetResponse(&response)
-        })), &mut token
+        })),
+        &mut token,
     )
 }
-#[cfg(test)]
-#[test]
-fn local_frame_only_emits_a_validated_link() {
-    let url = "https://www.youtube.com/embed/01a_bcDdE-2?start=54&autoplay=1";
-    assert_eq!(canonical(&frame_url(url)), url);
-    assert_eq!(
-        canonical("https://io.github.asta7777777.fortube.invalid/embed/01a_bcDdE-2"),
-        "https://io.github.asta7777777.fortube.invalid/embed/01a_bcDdE-2"
-    );
-    let page = frame_page(&frame_url(&format!("{url}&evil=<injected>"))).unwrap();
-    assert!(page.contains("start=54") && !page.contains("injected"));
-    assert!(page.contains("fullscreen\" allowfullscreen"));
-    assert!(frame_page("file:///bad").is_none());
-}
-
 pub struct Player {
     env: ICoreWebView2Environment,
     controller: ICoreWebView2Controller,
@@ -238,6 +173,7 @@ pub fn start(parent: RawWindow) -> Option<Receiver<Player>> {
                 Ok(())
             }));
         let options = CoreWebView2EnvironmentOptions::default();
+        options.set_additional_browser_arguments("--disable-features=BackForwardCache".into());
         options.set_language(crate::lang::current().tag().into());
         let options: ICoreWebView2EnvironmentOptions = options.into();
         CreateCoreWebView2EnvironmentWithOptions(
@@ -257,6 +193,7 @@ impl Player {
         parent: RawWindow,
     ) -> Result<Self> {
         let web = controller.CoreWebView2()?;
+        #[cfg(test)]
         frame_handler(&web, &env)?;
         let settings = web.Settings()?;
         settings.SetIsWebMessageEnabled(false)?;
@@ -408,7 +345,7 @@ impl Player {
         if !engine::allowed(url) {
             return false;
         }
-        unsafe { self.web.Navigate(&HSTRING::from(frame_url(url))).is_ok() }
+        unsafe { self.web.Navigate(&HSTRING::from(url)).is_ok() }
     }
     pub fn source(&self) -> Option<String> {
         let mut uri = PWSTR::null();
@@ -521,9 +458,6 @@ impl Player {
         }
     }
 
-    pub fn test_visits(&self) -> Receiver<String> {
-        self.test_query("Number(localStorage.getItem('testVisits'))")
-    }
     pub fn test_query(&self, script: &str) -> Receiver<String> {
         let (tx, rx) = mpsc::channel();
         unsafe {
@@ -548,42 +482,5 @@ impl Player {
                 )
                 .unwrap();
         }
-    }
-    pub fn test_frame(&self) -> Receiver<bool> {
-        use std::ptr::null_mut;
-        use windows::Win32::System::Com::IStream;
-        use windows_sys::Win32::{System::Com::*, UI::Shell::SHCreateStreamOnFileEx};
-        let (tx, rx) = mpsc::channel();
-        unsafe {
-            let mut raw = null_mut();
-            std::fs::create_dir_all("out").unwrap();
-            let dest = std::env::current_dir()
-                .unwrap()
-                .join("out")
-                .join("embed-test.png");
-            assert!(
-                SHCreateStreamOnFileEx(
-                    monitor::wide(dest.to_str().unwrap()).as_ptr(),
-                    STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE,
-                    0,
-                    1,
-                    null_mut(),
-                    &mut raw
-                ) >= 0
-            );
-            let stream = IStream::from_raw(raw);
-            let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
-                let _ = tx.send(result.is_ok());
-                Ok(())
-            }));
-            self.web
-                .CapturePreview(
-                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-                    &stream,
-                    &handler,
-                )
-                .unwrap();
-        }
-        rx
     }
 }

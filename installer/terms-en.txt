@@ -4,7 +4,7 @@ ForTube is an independent Windows application. No affiliation with YouTube, Goog
 
 Use the app only with content you are permitted to view. YouTube and Google handle account access. The sign-in profile stays on your computer after uninstalling. To clear it, sign out before removal.
 
-Video only tries Windows codecs first on compatible videos. ForTube includes a separate yt-dlp utility for public format lookup without your account cookies. Its license and third-party notices are in ForTube-tools. Third-party components remain subject to their own terms.
+Video only keeps the YouTube player and your chosen quality. Installed copies automatically check GitHub for stable releases and install verified downloads when the window is closed.
 
 The process review can force-close selected applications after confirmation. Save your work first. No level of memory use, frame rate or video availability is guaranteed.
 
