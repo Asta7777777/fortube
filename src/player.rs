@@ -1,6 +1,8 @@
 //! One lazily created WebView2 controller. All COM references stay on the UI
 //! apartment. Dropping the receiver also cancels a late initialization.
+mod handoff;
 use crate::{engine, monitor};
+pub use handoff::{Capture, Closing};
 use std::{
     cell::Cell,
     sync::mpsc::{self, Receiver},
@@ -30,6 +32,10 @@ pub const FAILED: u32 = WM_APP + 24;
 const ORIGIN: &str = "https://io.github.asta7777777.fortube";
 const EMBEDS: &str = "https://www.youtube.com/embed/";
 fn frame_url(url: &str) -> String {
+    #[cfg(test)]
+    if url.starts_with("https://www.youtube.com/watch?v=ForTube_000&") {
+        return TEST_URL.to_owned();
+    }
     match url.strip_prefix(EMBEDS) {
         Some(rest) => format!("{ORIGIN}/embed/{rest}"),
         None => url.to_owned(),
@@ -77,6 +83,19 @@ function ready(frame) {
 }
 </script>
 <body style="margin:0">
+<div id="movie_player"></div>
+<script>
+const fixture = document.getElementById("movie_player");
+fixture.getVideoData = () => ({video_id: 'ForTube_000'});
+fixture.getCurrentTime = () => 2.3;
+fixture.getPlayerResponse = () => ({
+    videoDetails:{videoId:'ForTube_000',title:'ForTube   /   720p'},
+    playabilityStatus:{status:'OK'},
+    streamingData:{formats:[{url:'https://fixture.googlevideo.com/videoplayback?fixture=clock',height:720,
+        mimeType:'video/mp4; codecs="avc1, mp4a"'}]}
+});
+localStorage.setItem('testVisits', Number(localStorage.getItem('testVisits') || 0) + 1);
+</script>
 <iframe style="width:100vw;height:100vh;border:0" allow="fullscreen" allowfullscreen
  onload="ready(this)"
  srcdoc="<body style='margin:0'><video muted style='width:100vw;height:100vh'></video></body>"></iframe>"#;
@@ -452,6 +471,22 @@ impl Player {
         }
     }
 
+    pub fn test_visits(&self) -> Receiver<String> {
+        assert_eq!(self.title().as_deref(), Some("ForTube fixture"));
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            self.web
+                .ExecuteScript(
+                    w!("Number(localStorage.getItem('testVisits'))"),
+                    &ExecuteScriptCompletedHandler::create(Box::new(move |result, text| {
+                        let _ = tx.send(text);
+                        result
+                    })),
+                )
+                .unwrap();
+        }
+        rx
+    }
     pub fn test_leave(&self) {
         unsafe {
             self.web

@@ -1,0 +1,183 @@
+//! Release a single dedicated WebView2 profile without touching other apps.
+//! The UI keeps pumping messages while the browser finishes shutting down.
+use super::*;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::{
+    Foundation::WAIT_OBJECT_0,
+    System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+};
+
+// Only read the video that the user explicitly selected. Do not copy the
+// account, cookies, headers, complete player response or any cipher fields.
+// Direct media URLs live just long enough to open the two media sources.
+const SNAPSHOT: &str = r#"(() => {
+    const p = document.getElementById('movie_player');
+    const v = document.querySelector('video.html5-main-video') || p?.querySelector('video');
+    if (!p || p.classList.contains('ad-showing')) return null;
+    const r = p.getPlayerResponse?.() || window.ytInitialPlayerResponse || {};
+    const d = r.videoDetails || {};
+    const id = p.getVideoData?.()?.video_id || d.videoId;
+    if (!id) return null;
+    const same = d.videoId === id;
+    const status = same ? r.playabilityStatus?.status : null;
+    const streams = same && status === 'OK' && !d.isPrivate && !d.isLive ? r.streamingData : null;
+    function formats(entries) {
+        return (Array.isArray(entries) ? entries : []).filter(f =>
+            !f.drmFamilies && !f.drmTrackType && !f.signatureCipher && !f.cipher &&
+            typeof f.url === 'string' && f.url.length < 16384 &&
+            /^https:\/\/[a-zA-Z0-9.-]+\.googlevideo\.com\/videoplayback\?/.test(f.url) &&
+            (f.mimeType?.startsWith('audio/mp4') || f.mimeType?.startsWith('video/mp4'))
+        ).slice(0,12).map(({url, mimeType, height, fps}) => ({url, mimeType, height, fps}));
+    }
+    const time = p.getCurrentTime?.() ?? v?.currentTime;
+    return {
+        videoDetails:{videoId:id, title:String(d.title||'YouTube').slice(0,160),
+            isPrivate:!!d.isPrivate, isLive:!!d.isLive},
+        playabilityStatus:{status},
+        time:Number.isFinite(time) ? time : null,
+        paused:!!(v?.paused && v?.readyState > 1 && !v?.ended),
+        volume: v ? (v.muted ? 0 : Math.round(v.volume*100)) : null,
+        streamingData:{formats:formats(streams?.formats),adaptiveFormats:formats(streams?.adaptiveFormats)}
+    };
+})()"#;
+
+pub struct Capture {
+    rx: Receiver<String>,
+    since: Instant,
+}
+impl Capture {
+    pub fn poll(&self) -> Option<String> {
+        match self.rx.try_recv() {
+            Ok(data) => Some(data),
+            Err(mpsc::TryRecvError::Empty) if self.since.elapsed() < Duration::from_secs(2) => None,
+            _ => Some(String::new()),
+        }
+    }
+}
+
+pub struct Closing {
+    subscription: Option<(ICoreWebView2Environment5, i64)>,
+    notification: Receiver<()>,
+    handles: Vec<monitor::Owned>,
+    notified: bool,
+    started: Instant,
+}
+impl Closing {
+    pub fn done(&mut self) -> bool {
+        self.notified |= self.notification.try_recv().is_ok();
+        let exited = !self.handles.is_empty()
+            && self
+                .handles
+                .iter()
+                .all(|h| unsafe { WaitForSingleObject(h.0, 0) == WAIT_OBJECT_0 });
+        // On current runtimes the event covers the whole process collection,
+        // including sub-processes created after the last snapshot.
+        if self.subscription.is_some() {
+            self.notified && (self.handles.is_empty() || exited)
+        } else {
+            exited
+        }
+    }
+    pub fn timed_out(&self) -> bool {
+        self.started.elapsed() >= Duration::from_secs(15)
+    }
+}
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some((env, token)) = self.subscription.take() {
+            unsafe {
+                let _ = env.remove_BrowserProcessExited(token);
+            }
+        }
+    }
+}
+
+impl Player {
+    pub fn capture(&self) -> Option<Capture> {
+        engine::clip(&self.source()?)?;
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            self.web
+                .ExecuteScript(
+                    &HSTRING::from(SNAPSHOT),
+                    &ExecuteScriptCompletedHandler::create(Box::new(move |result, value| {
+                        if result.is_ok() && value.len() <= 512 * 1024 {
+                            let _ = tx.send(value);
+                        }
+                        Ok(())
+                    })),
+                )
+                .ok()?;
+        }
+        Some(Capture {
+            rx,
+            since: Instant::now(),
+        })
+    }
+    pub fn process_handles(&self) -> Vec<monitor::Owned> {
+        let mut handles = vec![];
+        unsafe {
+            let mut browser = 0;
+            let _ = self.web.BrowserProcessId(&mut browser);
+            let mut ids = vec![browser];
+            if let Ok(infos) = self
+                .env
+                .cast::<ICoreWebView2Environment8>()
+                .and_then(|v| v.GetProcessInfos())
+            {
+                let mut n = 0;
+                let _ = infos.Count(&mut n);
+                for i in 0..n {
+                    let mut id = 0;
+                    if infos
+                        .GetValueAtIndex(i)
+                        .and_then(|v| v.ProcessId(&mut id))
+                        .is_ok()
+                        && id > 0
+                        && id as u32 != browser
+                    {
+                        ids.push(id as u32);
+                    }
+                }
+            }
+            for pid in ids.into_iter().filter(|id| *id != 0) {
+                let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                if !h.is_null() {
+                    handles.push(monitor::Owned(h));
+                }
+            }
+        }
+        handles
+    }
+    pub fn close(self) -> Closing {
+        let handles = self.process_handles();
+        let (tx, notification) = mpsc::channel();
+        let subscription = unsafe {
+            self.env
+                .cast::<ICoreWebView2Environment5>()
+                .ok()
+                .and_then(|env| {
+                    let mut token = 0;
+                    env.add_BrowserProcessExited(
+                        &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+                            let _ = tx.send(());
+                            Ok(())
+                        })),
+                        &mut token,
+                    )
+                    .ok()?;
+                    Some((env, token))
+                })
+        };
+        // Drop closes the controller and releases all web references now.
+        // The last environment reference is retired before playback starts.
+        drop(self);
+        Closing {
+            subscription,
+            notification,
+            handles,
+            notified: false,
+            started: Instant::now(),
+        }
+    }
+}

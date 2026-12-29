@@ -1,6 +1,8 @@
 //! Native, DPI-aware views. Each drawing pass produces the hit map used by
 //! the window. No browser, HTML, GPU surface or animation loop for these views.
+mod playback;
 use crate::{catalog::APPS, engine::*, monitor::wide};
+pub use playback::{picture, playback};
 #[cfg(test)]
 use std::ptr::null_mut;
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
@@ -26,6 +28,14 @@ pub enum Action {
     Subs,
     Unload,
     Mode,
+    Toggle,
+    Rewind,
+    Forward,
+    Quieter,
+    Louder,
+    Mute,
+    Scrub,
+    Expand,
     Back,
     Recent(usize),
     Sort(usize),
@@ -47,6 +57,16 @@ pub type Map = Vec<(RECT, Action)>;
 #[derive(Default)]
 pub struct View {
     pub tasks: bool,
+    pub lite: bool,
+    pub hint: bool,
+    pub transition: bool,
+    pub title: String,
+    pub duration: u64,
+    pub frame: Option<crate::native::Frame>,
+    pub volume: u8,
+    pub paused: bool,
+    pub sound: bool,
+    pub ended: bool,
     pub titles: Vec<(String, String)>,
     pub active: bool,
     pub loading: bool,
@@ -255,7 +275,23 @@ impl Canvas<'_> {
     }
     fn meter(&self) {
         let (w, v) = (self.w, self.v);
-        let status = if v.loading {
+        if v.hint && !v.tasks {
+            self.label(
+                402,
+                0,
+                w - 470,
+                56,
+                "Сначала открой видео на YouTube",
+                14,
+                LIME,
+                600,
+                DT_RIGHT,
+            );
+            return;
+        }
+        let status = if v.lite && !v.transition {
+            "Rust".into()
+        } else if v.loading {
             "Запуск…".into()
         } else if v.active {
             v.runtime.map(ram).unwrap_or_else(|| "…".into())
@@ -328,20 +364,7 @@ impl Canvas<'_> {
             self.button(Back, 8, 62, 46, 38, "←", PAPER, INK);
             self.fill(60, 62, w - 367, 38, WHITE);
             self.button(Search, w - 377, 62, 70, 38, "Найти", PLUM, WHITE);
-            self.button(
-                Mode,
-                w - 300,
-                62,
-                154,
-                38,
-                if v.engine.full {
-                    "Весь YouTube"
-                } else {
-                    "Только видео"
-                },
-                PAPER,
-                INK,
-            );
+            self.button(Mode, w - 300, 62, 154, 38, "Только видео", PAPER, INK);
             self.button(Unload, w - 139, 62, 131, 38, "Выгрузить", INK, WHITE);
             if v.loading || !v.problem.is_empty() {
                 self.label(
@@ -442,16 +465,8 @@ impl Canvas<'_> {
                 (Subs, "Подписки", "Новые видео каналов", PLUM),
                 (
                     Mode,
-                    if v.engine.full {
-                        "Весь YouTube"
-                    } else {
-                        "Только видео"
-                    },
-                    if v.engine.full {
-                        "Включить лёгкий режим"
-                    } else {
-                        "Открывать полные страницы"
-                    },
+                    "Только видео",
+                    "Сначала выбери ролик на YouTube",
                     0x007564,
                 ),
             ]
@@ -1037,6 +1052,62 @@ pub unsafe fn paint(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map
     DeleteObject(bmp);
     DeleteDC(buf);
     map
+}
+#[cfg(test)]
+pub unsafe fn test_video(v: &View) {
+    std::fs::create_dir_all("out").unwrap();
+    let (w, h, dpi) = (1075, 815, 120);
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biPlanes = 1;
+    let dc = CreateCompatibleDC(null_mut());
+    let mut ptr = null_mut();
+    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    assert!(!ptr.is_null());
+    let old = SelectObject(dc, bitmap);
+    let mut map = vec![];
+    playback(
+        dc,
+        &mut map,
+        v,
+        w,
+        h,
+        dpi,
+        false,
+        RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+    );
+    assert!(map.iter().any(|e| e.1 == Action::Mode));
+    assert!(map.iter().any(|e| e.1 == Action::Expand));
+    GdiFlush();
+    let data = std::slice::from_raw_parts(ptr.cast::<u8>(), (w * h * 4) as usize);
+    let rgb: Vec<_> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|x| [x[2], x[1], x[0]])
+        .collect();
+    let mut writer = png::Encoder::new(
+        std::fs::File::create("out/playing.png").unwrap(),
+        w as u32,
+        h as u32,
+    );
+    writer.set_color(png::ColorType::Rgb);
+    writer
+        .write_header()
+        .unwrap()
+        .write_image_data(&rgb)
+        .unwrap();
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
 }
 #[cfg(test)]
 mod tests {

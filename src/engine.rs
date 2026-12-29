@@ -144,27 +144,15 @@ pub fn resolve(input: &str, lite: bool) -> Option<String> {
 #[derive(Default)]
 pub struct Engine {
     pub current: String,
-    pub full: bool,
     pub recent: Vec<Clip>,
     pub back: Vec<String>,
 }
 impl Engine {
-    pub fn visit(&mut self, url: &str) -> Option<String> {
+    pub fn visit(&mut self, url: &str) {
         if self.current == url || !allowed(url) {
-            return None;
+            return;
         }
         if let Some(c) = clip(url) {
-            if !self.full && !url.contains("/embed/") {
-                // Honor the player's own "Watch on YouTube" link if embedding
-                // is restricted. Sending it straight back to the same embed loops.
-                if self.current.starts_with("https://www.youtube.com/embed/")
-                    && clip(&self.current).is_some_and(|last| last.id == c.id)
-                {
-                    self.full = true;
-                } else {
-                    return Some(c.url(true));
-                }
-            }
             self.recent.retain(|prev| prev.id != c.id);
             self.recent.insert(0, c);
             self.recent.truncate(6);
@@ -180,7 +168,6 @@ impl Engine {
             self.back.push(self.current.clone());
         }
         self.current = url.to_owned();
-        None
     }
     pub fn previous(&mut self) -> Option<String> {
         self.current.clear();
@@ -189,7 +176,6 @@ impl Engine {
     pub fn unload(&mut self) {
         self.current.clear();
         self.back.clear();
-        self.full = false;
     }
 }
 pub fn app_for(name: &str) -> Option<usize> {
@@ -316,10 +302,9 @@ mod tests {
         }
         let mut e = Engine::default();
         e.visit(HOME);
-        let embed = e
-            .visit("https://www.youtube.com/watch?v=01a_bcDdE-2")
-            .unwrap();
-        e.visit(&embed);
+        let watch = "https://www.youtube.com/watch?v=01a_bcDdE-2";
+        e.visit(watch);
+        assert_eq!(e.current, watch);
         assert_eq!(e.previous().unwrap(), HOME);
         assert_eq!(e.recent.len(), 1);
         e.visit("https://accounts.google.com/login?private");
@@ -329,13 +314,12 @@ mod tests {
         assert!(e.current.is_empty());
     }
     #[test]
-    fn watch_on_youtube_can_leave_a_restricted_embed() {
-        let c = clip("https://youtu.be/01a_bcDdE-2").unwrap();
+    fn watching_does_not_redirect_to_an_embed() {
+        let c = clip("https://youtu.be/01a_bcDdE-2?t=8").unwrap();
         let mut engine = Engine::default();
-        engine.visit(&c.url(true));
-        assert!(engine.visit(&c.url(false)).is_none());
-        assert!(engine.full);
+        engine.visit(&c.url(false));
         assert_eq!(engine.current, c.url(false));
+        assert_eq!(engine.recent, vec![c]);
     }
     #[test]
     fn protect() {

@@ -1,11 +1,14 @@
 //! Single top-level window, one EDIT child and an optional video controller.
 //! The watcher has no direct path to process termination.
+mod playback;
 use crate::{
     engine::{self, Snapshot, Target, Watch},
     fullscreen::{self, Windowed},
     monitor::{self, wide},
+    native::{self, Command},
     paint::{self, Action, View},
     player::{self, Player},
+    youtube,
 };
 use std::{
     cell::RefCell,
@@ -119,6 +122,12 @@ struct App {
     player: Option<Player>,
     pending: Option<Receiver<Player>>,
     next: String,
+    decoder: Option<native::Player>,
+    capture: Option<player::Capture>,
+    closing: Option<player::Closing>,
+    current: Option<engine::Clip>,
+    staged: Option<youtube::Outcome<youtube::Playback>>,
+    unmute: u8,
 }
 impl App {
     unsafe fn init(hwnd: HWND, icon: HICON) -> Self {
@@ -158,6 +167,7 @@ impl App {
             height: 0,
             v: View {
                 watching: true,
+                volume: 80,
                 native: monitor::my_ram(),
                 ..Default::default()
             },
@@ -169,6 +179,12 @@ impl App {
             player: None,
             pending: None,
             next: String::new(),
+            decoder: None,
+            capture: None,
+            closing: None,
+            current: None,
+            staged: None,
+            unmute: 80,
         };
         a.layout();
         a.slow_timer();
@@ -184,7 +200,11 @@ impl App {
             return;
         }
         if enter {
-            if self.v.tasks || self.player.is_none() || IsWindowVisible(self.hwnd) == 0 {
+            if self.v.tasks
+                || self.v.transition
+                || (self.player.is_none() && self.v.frame.is_none())
+                || IsWindowVisible(self.hwnd) == 0
+            {
                 return;
             }
             let Some(frame) = Windowed::enter(self.hwnd) else {
@@ -224,6 +244,9 @@ impl App {
         if r.right <= 0 || r.bottom <= 0 {
             return;
         }
+        if let Some(decoder) = &self.decoder {
+            decoder.visible(!self.v.tasks && IsIconic(self.hwnd) == 0);
+        }
         self.width = r.right;
         self.height = r.bottom;
         self.press = None;
@@ -246,7 +269,7 @@ impl App {
         let (x, y, w, h) = paint::edit(paint::logical(self.width, dpi), active);
         let s = |n| paint::scale(n, dpi);
         let size = -s(if active { 16 } else { 18 });
-        if self.font_size != size && !self.v.tasks {
+        if self.font_size != size && !self.v.tasks && !self.v.lite {
             let font = CreateFontW(
                 size,
                 0,
@@ -280,7 +303,7 @@ impl App {
             s(w),
             s(h),
             SWP_NOACTIVATE
-                | if self.v.tasks {
+                | if self.v.tasks || self.v.lite {
                     SWP_HIDEWINDOW
                 } else {
                     SWP_SHOWWINDOW
@@ -291,7 +314,7 @@ impl App {
                 s(paint::BAR),
                 r.right,
                 r.bottom,
-                !self.v.tasks && IsIconic(self.hwnd) == 0,
+                !self.v.tasks && !self.v.lite && IsIconic(self.hwnd) == 0,
             );
         }
         self.scroll(0);
@@ -343,7 +366,12 @@ impl App {
         entries.get((selected - 1) as usize).map(|p| p.0)
     }
     unsafe fn timers(&self) {
-        if self.scan.is_some() || self.helper.is_some() || self.pending.is_some() {
+        if self.scan.is_some()
+            || self.helper.is_some()
+            || self.pending.is_some()
+            || self.closing.is_some()
+            || self.v.transition
+        {
             SetTimer(self.hwnd, 2, 110, None);
         } else {
             KillTimer(self.hwnd, 2);
@@ -365,7 +393,9 @@ impl App {
     unsafe fn unload(&mut self) {
         self.fullscreen(false);
         self.pending = None;
-        self.player = None;
+        self.reset_video();
+        self.retire_web();
+        self.v.hint = false;
         self.next.clear();
         self.v.engine.unload();
         self.v.active = false;
@@ -381,6 +411,11 @@ impl App {
             return;
         }
         self.fullscreen(false);
+        if self.v.lite {
+            self.reset_video();
+            self.layout();
+        }
+        self.v.hint = false;
         self.v.problem.clear();
         self.v.missing = false;
         if let Some(p) = &self.player {
@@ -390,10 +425,10 @@ impl App {
             }
         } else {
             self.next = url;
-            if self.pending.is_none() {
+            if self.pending.is_none() && self.closing.is_none() {
                 self.pending = player::start(self.hwnd);
             }
-            self.v.active = self.pending.is_some();
+            self.v.active = self.pending.is_some() || self.closing.is_some();
             self.v.loading = self.v.active;
             self.v.missing = !self.v.active;
             self.layout();
@@ -402,6 +437,7 @@ impl App {
         self.redraw();
     }
     unsafe fn poll(&mut self) {
+        self.poll_transfer();
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(p) => {
@@ -496,7 +532,7 @@ impl App {
         self.layout();
         self.slow_timer();
         SetForegroundWindow(self.hwnd);
-        if tasks {
+        if tasks || self.v.lite {
             SetFocus(self.hwnd);
         } else if !self.v.active {
             SetFocus(self.edit);
@@ -573,15 +609,13 @@ impl App {
             Subs => self.navigate(engine::SUBS.into()),
             Recent(i) => {
                 if let Some(c) = self.v.engine.recent.get(i) {
-                    self.navigate(c.url(!self.v.engine.full));
+                    self.navigate(c.url(false));
                 }
             }
             Search => {
                 let mut s = [0u16; 2050];
                 let len = GetWindowTextW(self.edit, s.as_mut_ptr(), 2050) as usize;
-                if let Some(url) =
-                    engine::resolve(&String::from_utf16_lossy(&s[..len]), !self.v.engine.full)
-                {
+                if let Some(url) = engine::resolve(&String::from_utf16_lossy(&s[..len]), false) {
                     self.navigate(url);
                     SetWindowTextW(self.edit, w!(""));
                     SetFocus(self.hwnd);
@@ -592,12 +626,39 @@ impl App {
                     SetFocus(self.edit);
                 }
             }
-            Mode => {
-                self.v.engine.full = !self.v.engine.full;
-                if let Some(c) = engine::clip(&self.v.engine.current) {
-                    self.navigate(c.url(!self.v.engine.full));
+            Mode => self.only_video(),
+            Expand => self.fullscreen(self.windowed.is_none()),
+            Toggle => {
+                if self.v.ended {
+                    self.seek(0);
+                } else if self.v.frame.is_some() {
+                    self.v.paused = !self.v.paused;
+                    self.send(Command::Pause(self.v.paused));
                 }
             }
+            Rewind | Forward => {
+                let ms = self.v.frame.as_ref().map(|f| f.ms).unwrap_or_default();
+                self.seek(if a == Rewind {
+                    ms.saturating_sub(10000)
+                } else {
+                    ms + 10000
+                });
+            }
+            Mute | Quieter | Louder => {
+                self.v.volume = match a {
+                    Mute if self.v.volume > 0 => {
+                        self.unmute = self.v.volume;
+                        0
+                    }
+                    Mute => self.unmute.max(10),
+                    Quieter => self.v.volume.saturating_sub(10),
+                    _ => (self.v.volume + 10).min(100),
+                };
+                if !self.v.ended {
+                    self.send(Command::Volume(self.v.volume));
+                }
+            }
+            Scrub => {}
             Unload => self.unload(),
             Package => {
                 let winget = std::env::var_os("LOCALAPPDATA")
@@ -704,11 +765,15 @@ impl App {
     unsafe fn message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let hwnd = self.hwnd;
         match msg {
+            native::WAKE => self.media_event(),
             WM_SIZE => {
                 if !self.v.watching {
                     self.slow_timer();
                 }
                 if wp == SIZE_MINIMIZED as usize {
+                    if let Some(d) = &self.decoder {
+                        d.visible(false);
+                    }
                     if let Some(p) = &self.player {
                         p.layout(
                             paint::scale(paint::BAR, self.dpi),
@@ -744,7 +809,18 @@ impl App {
                 let mut ps: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
                 if !dc.is_null() {
-                    if self.windowed.is_some() {
+                    if self.v.lite && !self.v.tasks {
+                        paint::playback(
+                            dc,
+                            &mut self.map,
+                            &self.v,
+                            self.width,
+                            self.height,
+                            self.dpi,
+                            self.windowed.is_some(),
+                            ps.rcPaint,
+                        );
+                    } else if self.windowed.is_some() {
                         FillRect(dc, &ps.rcPaint, GetStockObject(BLACK_BRUSH) as HBRUSH);
                     } else if self.map.is_empty()
                         || !paint::paint_meter(dc, self.width, self.dpi, &self.v, ps.rcPaint)
@@ -765,16 +841,32 @@ impl App {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 }
             }
+            WM_MOUSEWHEEL if !self.v.tasks && self.v.frame.is_some() => {
+                self.action(if (wp >> 16) as i16 > 0 {
+                    Action::Louder
+                } else {
+                    Action::Quieter
+                })
+            }
             WM_MOUSEWHEEL if self.v.tasks => {
                 self.scroll(if (wp >> 16) as i16 > 0 { -2 } else { 2 })
             }
             WM_LBUTTONDOWN => {
+                if self.v.lite && !self.v.tasks {
+                    SetFocus(hwnd);
+                }
                 self.press = self.at(lp);
             }
             WM_LBUTTONUP => {
                 if let Some(action) = self.press.take() {
                     if self.at(lp) == Some(action) {
-                        self.action(action);
+                        if action == Action::Scrub {
+                            let w = (paint::logical(self.width, self.dpi) - 48).max(1);
+                            let x = (paint::logical(lp as i16 as i32, self.dpi) - 24).clamp(0, w);
+                            self.seek(self.v.duration.saturating_mul(x as u64) / w as u64);
+                        } else {
+                            self.action(action);
+                        }
                     }
                 }
             }
@@ -797,19 +889,23 @@ impl App {
                     {
                         self.v.native = native;
                         self.v.runtime = runtime;
-                        let meter = paint::meter_rect(self.width, self.dpi);
-                        InvalidateRect(hwnd, &meter, 0);
+                        if self.v.lite && !self.v.tasks {
+                            let mut bar = paint::picture(self.width, self.height, self.dpi, false);
+                            bar.top = bar.bottom;
+                            bar.bottom = self.height;
+                            InvalidateRect(hwnd, &bar, 0);
+                        } else {
+                            let meter = paint::meter_rect(self.width, self.dpi);
+                            InvalidateRect(hwnd, &meter, 0);
+                        }
                     }
                 }
             }
-            player::SOURCE => {
+            player::SOURCE if !self.v.lite => {
                 if let Some(url) = self.player.as_ref().and_then(Player::source) {
-                    let old_mode = self.v.engine.full;
-                    if let Some(target) = self.v.engine.visit(&url) {
-                        self.navigate(target);
-                    } else if old_mode != self.v.engine.full {
-                        self.redraw();
-                    }
+                    self.v.engine.visit(&url);
+                    self.v.hint = false;
+                    self.redraw();
                 }
             }
             player::TITLE => {
@@ -821,7 +917,7 @@ impl App {
                     }
                 }
             }
-            player::SCREEN => {
+            player::SCREEN if !self.v.lite => {
                 if let Some(p) = &self.player {
                     self.fullscreen(p.fullscreen());
                 }
@@ -831,6 +927,7 @@ impl App {
                 self.v.problem = "Плеер остановился. Открой видео ещё раз.".into();
                 self.redraw();
             }
+            player::KEY if self.player.is_none() => {}
             player::KEY | WM_KEYDOWN if wp == VK_F11 as usize => {
                 if lp & (1 << 30) == 0 {
                     self.fullscreen(self.windowed.is_none());
@@ -846,12 +943,28 @@ impl App {
                 WM_RBUTTONUP => self.action(Action::Menu),
                 _ => {}
             },
-            OPEN => self.show(wp == 1),
+            OPEN => {
+                self.show(wp == 1);
+                if wp == 2 && !self.v.active && !self.v.busy {
+                    self.navigate(engine::HOME.into());
+                }
+            }
             REFRESH => {
                 if self.v.tasks {
                     self.action(Action::Rescan)
                 }
             }
+            WM_KEYDOWN if self.v.lite && !self.v.tasks => match wp as u16 {
+                VK_SPACE => self.action(Action::Toggle),
+                VK_LEFT => self.action(Action::Rewind),
+                VK_RIGHT => self.action(Action::Forward),
+                VK_UP => self.action(Action::Louder),
+                VK_DOWN => self.action(Action::Quieter),
+                VK_M => self.action(Action::Mute),
+                VK_F if lp & (1 << 30) == 0 => self.action(Action::Expand),
+                VK_ESCAPE if lp & (1 << 30) == 0 => self.action(Action::Mode),
+                _ => return None,
+            },
             WM_KEYDOWN if wp == VK_ESCAPE as usize => {
                 if lp & (1 << 30) != 0 {
                     return Some(0);
@@ -982,7 +1095,18 @@ pub fn run() {
         let existing = FindWindowW(wide(monitor::CLASS).as_ptr(), NAME);
         if !existing.is_null() {
             if !watch {
-                PostMessageW(existing, OPEN, tasks as usize, 0);
+                PostMessageW(
+                    existing,
+                    OPEN,
+                    if tasks {
+                        1
+                    } else if watch {
+                        0
+                    } else {
+                        2
+                    },
+                    0,
+                );
             }
             return;
         }
@@ -995,7 +1119,18 @@ pub fn run() {
             let tray = app.tray;
             APP.replace(Some(app));
             if !watch || !tray {
-                PostMessageW(hwnd, OPEN, tasks as usize, 0);
+                PostMessageW(
+                    hwnd,
+                    OPEN,
+                    if tasks {
+                        1
+                    } else if watch {
+                        0
+                    } else {
+                        2
+                    },
+                    0,
+                );
             }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1025,7 +1160,7 @@ mod tests {
         time::{Duration, Instant},
     };
     #[track_caller]
-    unsafe fn wait(until: impl Fn() -> bool) {
+    unsafe fn wait(mut until: impl FnMut() -> bool) {
         let start = Instant::now();
         let mut msg = MSG::default();
         while !until() && start.elapsed() < Duration::from_secs(22) {
@@ -1145,6 +1280,98 @@ mod tests {
             monitor.bottom - monitor.top
         );
     }
+    unsafe fn check_handoff(hwnd: HWND) {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let original = frame(hwnd);
+        let handles = inspect(|a| a.player.as_ref().unwrap().process_handles());
+        assert!(!handles.is_empty());
+        let mark = Instant::now();
+        APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Mode));
+        wait(|| {
+            inspect(|a| {
+                assert!(a.v.problem.is_empty(), "{}", a.v.problem);
+                if a.decoder.is_some() {
+                    assert!(a.closing.is_none() && a.player.is_none() && a.pending.is_none());
+                    assert!(handles
+                        .iter()
+                        .all(|h| WaitForSingleObject(h.0, 0) == WAIT_OBJECT_0));
+                }
+                a.v.frame.as_ref().is_some_and(|f| f.ms >= 2200)
+            })
+        });
+        println!(
+            "HANDOFF stopped_processes={} elapsed_ms={} native_bytes={}",
+            handles.len(),
+            mark.elapsed().as_millis(),
+            monitor::my_ram()
+        );
+        inspect(|a| {
+            assert!(a.v.lite && !a.v.transition && a.v.runtime.is_none());
+            assert_eq!(a.current.as_ref().unwrap().start, 2);
+            assert_eq!(a.hwnd, hwnd);
+            assert_eq!(IsWindowVisible(a.edit), 0);
+            let f = a.v.frame.as_ref().unwrap();
+            assert_eq!((f.w, f.h), (1280, 720));
+            assert!(f.ms < 5500 && a.v.duration > 11000);
+            assert_eq!(a.v.title, "ForTube   /   720p");
+        });
+        let mut samples = Vec::new();
+        let start = Instant::now();
+        wait(|| {
+            samples.push(monitor::my_ram());
+            start.elapsed() > Duration::from_secs(3)
+        });
+        println!(
+            "HANDOFF working_set samples={} mean_bytes={} high_bytes={}",
+            samples.len(),
+            samples.iter().sum::<u64>() / samples.len() as u64,
+            samples.iter().max().unwrap()
+        );
+        SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE as usize, 0);
+        inspect(|a| {
+            assert!(a.v.paused);
+            assert!(a.v.frame.as_ref().unwrap().ms >= 4200);
+            paint::test_video(&a.v);
+        });
+        APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Expand));
+        let m = fullscreen::monitor_bounds(hwnd).unwrap();
+        assert_eq!(frame(hwnd), [m.left, m.top, m.right, m.bottom]);
+        assert!(inspect(|a| a.windowed.is_some() && a.player.is_none()));
+        SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        assert_eq!(frame(hwnd), original);
+        SendMessageW(hwnd, OPEN, 1, 0);
+        assert!(inspect(|a| a.v.tasks
+            && a.decoder.is_some()
+            && a.player.is_none()));
+        SendMessageW(hwnd, OPEN, 0, 0);
+        APP.with_borrow_mut(|a| a.as_mut().unwrap().seek(8000));
+        wait(|| inspect(|a| a.v.frame.as_ref().is_some_and(|f| f.ms >= 8000)));
+        APP.with_borrow_mut(|a| {
+            let a = a.as_mut().unwrap();
+            let seconds = a.v.frame.as_ref().unwrap().ms / 1000;
+            a.action(Action::Mode);
+            assert!(a.decoder.is_none() && !a.v.lite && a.v.frame.is_none());
+            assert_eq!(
+                a.next,
+                format!("https://www.youtube.com/watch?v=ForTube_000&t={seconds}s")
+            );
+        });
+        wait(|| {
+            inspect(|a| {
+                a.player.as_ref().and_then(Player::title).as_deref() == Some("ForTube fixture")
+            })
+        });
+        let result = inspect(|a| a.player.as_ref().unwrap().test_visits());
+        let visits = std::cell::Cell::new(0);
+        wait(|| {
+            if let Ok(value) = result.try_recv() {
+                visits.set(value.parse::<usize>().unwrap());
+            }
+            visits.get() > 0
+        });
+        assert_eq!(visits.get(), 2);
+        println!("HANDOFF playback=ok fullscreen=ok resume=ok profile_after_browser_restart=ok");
+    }
     #[test]
     fn one_window_lifecycle() {
         unsafe {
@@ -1195,6 +1422,7 @@ mod tests {
                     a.action(Action::Video);
                 });
                 check_fullscreen(hwnd);
+                check_handoff(hwnd);
                 APP.with_borrow_mut(|a| {
                     let a = a.as_mut().unwrap();
                     a.fullscreen(true);
