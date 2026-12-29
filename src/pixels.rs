@@ -1,5 +1,19 @@
 //! NV12 planes are top-down, independent of the RGB stride a Windows driver
 //! would choose. Convert each shared 2x2 chroma block once, into top-down BGRX.
+pub fn visible_size(coded: (u32, u32), original: (u32, u32)) -> (u32, u32) {
+    fn dimension(encoded: u32, visible: u32) -> u32 {
+        if visible > 0 && visible <= 1920 && visible.next_multiple_of(16) == encoded {
+            visible
+        } else {
+            encoded
+        }
+    }
+    (
+        dimension(coded.0, original.0),
+        dimension(coded.1, original.1),
+    )
+}
+
 pub struct Matrix {
     y: i32,
     black: i32,
@@ -51,7 +65,14 @@ impl Matrix {
         {
             return None;
         }
-        let base = pitch * h;
+        // Some Windows NV12 buffers put chroma after padded luma rows.
+        // Match the exact plane sizes so tight frames need no repacking.
+        let padded = pitch * h.next_multiple_of(16);
+        let base = if src.len() == padded * 3 / 2 {
+            padded
+        } else {
+            pitch * h
+        };
         if src.len() < base + base / 2 {
             return None;
         }
@@ -90,6 +111,21 @@ mod tests {
         assert!(m.convert(&src[..7], 2, 2, 4, vec![]).is_none());
         assert!(m.convert(&src, 3, 2, 4, vec![]).is_none());
         assert!(m.convert(&src, 2, 2, 1, vec![]).is_none());
+    }
+    #[test]
+    fn nv12_padding_after_visible_luma_stays_out_of_chroma() {
+        assert_eq!(visible_size((640, 368), (640, 360)), (640, 360));
+        assert_eq!(visible_size((640, 360), (1280, 720)), (640, 360));
+        let m = Matrix::new(false, false);
+        let mut bytes = vec![16; 640 * 368];
+        bytes.extend(vec![128; 640 * 184]);
+        let result = m.convert(&bytes, 640, 360, 640, vec![]).unwrap();
+        assert_eq!(result.len(), 640 * 360 * 4);
+        assert!(result
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 0, 255]));
     }
     #[test]
     fn red_is_bgrx() {

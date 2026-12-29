@@ -238,13 +238,21 @@ struct ImageLayout {
     matrix: crate::pixels::Matrix,
 }
 impl ImageLayout {
-    unsafe fn read(mt: &IMFMediaType) -> Outcome<Self> {
+    unsafe fn read(mt: &IMFMediaType, visible: (u32, u32)) -> Outcome<Self> {
+        if mt.GetGUID(&MF_MT_SUBTYPE).map_err(|_| T::Format)? != MFVideoFormat_NV12 {
+            return Err(T::Format);
+        }
         let size = mt.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| DECODE)?;
-        let (w, h) = ((size >> 32) as u32, size as u32);
+        let (coded_w, coded_h) = ((size >> 32) as u32, size as u32);
+        // H.264 decoders can announce macroblock-aligned storage after the
+        // first packet (640x368 for 640x360). Keep the visible crop.
+        let (w, h) = crate::pixels::visible_size((coded_w, coded_h), visible);
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 1920 * 1080 {
             return Err(T::Resolution);
         }
-        let stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w);
+        let stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(coded_w);
+        #[cfg(test)]
+        println!("LAYOUT coded={coded_w}x{coded_h} visible={w}x{h} stride={stride}");
         let bt709 = match mt.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or_default() {
             1 => true,
             2 => false,
@@ -287,7 +295,24 @@ impl Sample {
         self.with_bytes(256 * 1024, |b| b.to_vec())
     }
 }
-unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
+unsafe fn pcm_format(mt: &IMFMediaType) -> Outcome<(u32, u32, u32)> {
+    if mt.GetGUID(&MF_MT_SUBTYPE).map_err(|_| T::Format)? != MFAudioFormat_PCM {
+        return Err(T::Format);
+    }
+    Ok((
+        mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+            .map_err(|_| T::Format)?,
+        mt.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+            .map_err(|_| T::Format)?,
+        mt.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+            .map_err(|_| T::Format)?,
+    ))
+}
+unsafe fn sample(
+    r: &IMFSourceReader,
+    id: u32,
+    mut on_format: impl FnMut(&IMFMediaType) -> Outcome<()>,
+) -> Outcome<Option<Sample>> {
     for _ in 0..64 {
         let (mut flags, mut time, mut packet) = (0, 0, None);
         r.ReadSample(
@@ -306,7 +331,12 @@ unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
             return Ok(None);
         }
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-            return Err(T::Format);
+            // A format notification can arrive with the very first frame.
+            // Revalidate the negotiated output without dropping that frame.
+            let mt = r.GetCurrentMediaType(id).map_err(|_| T::Format)?;
+            #[cfg(test)]
+            println!("READER output_changed video={}", id == VIDEO);
+            on_format(&mt)?;
         }
         let Some(packet) = packet else { continue };
         let buffer = packet.ConvertToContiguousBuffer().map_err(|_| DECODE)?;
@@ -412,7 +442,8 @@ fn try_source(worker: &Worker, source: Source, from: u64, title: &str, volume: u
         }
         let output =
             select(&video, VIDEO, &MFMediaType_Video, &MFVideoFormat_NV12).map_err(|_| DECODE)?;
-        let image = ImageLayout::read(&output)?;
+        let size = native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+        let image = ImageLayout::read(&output, ((size >> 32) as u32, size as u32))?;
         let duration = video
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
             .ok()
@@ -425,24 +456,13 @@ fn try_source(worker: &Worker, source: Source, from: u64, title: &str, volume: u
             .transpose()
             .map_err(|_| BAD_MEDIA)?;
         let audio = separate.as_ref().unwrap_or(&video);
-        let mut has_audio = false;
-        let sound = if let Ok(format) = select(audio, AUDIO, &MFMediaType_Audio, &MFAudioFormat_PCM)
-        {
-            has_audio = true;
-            Output::new(
-                format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0),
-                format
-                    .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
-                    .unwrap_or(0),
-                format.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0),
-            )
-        } else {
-            let _ = audio.SetStreamSelection(AUDIO, false);
-            None
-        };
+        let format =
+            select(audio, AUDIO, &MFMediaType_Audio, &MFAudioFormat_PCM).map_err(|_| DECODE)?;
+        let pcm = pcm_format(&format)?;
+        let sound = Output::new(pcm.0, pcm.1, pcm.2);
         // A missing audio track or output must not replace a working site
         // player with a silent video. The Windows test VM has no audio device.
-        if !has_audio || (!cfg!(test) && sound.is_none()) {
+        if !cfg!(test) && sound.is_none() {
             return Err(DECODE);
         }
         let mut pipeline = Pipeline {
@@ -451,7 +471,7 @@ fn try_source(worker: &Worker, source: Source, from: u64, title: &str, volume: u
             worker,
             image,
             sound,
-            has_audio,
+            pcm,
             volume,
             duration,
             frames: 0,
@@ -466,7 +486,7 @@ struct Pipeline<'a> {
     worker: &'a Worker,
     image: ImageLayout,
     sound: Option<Output>,
-    has_audio: bool,
+    pcm: (u32, u32, u32),
     volume: u8,
     duration: u64,
     frames: usize,
@@ -502,14 +522,18 @@ impl Pipeline<'_> {
                 self.seek(start)?;
             }
             let mut clock: Option<Instant> = None;
-            let mut audio_end = !self.has_audio;
+            let mut audio_end = false;
             let mut audio_until = 0;
             let mut paused = None;
             loop {
                 if self.worker.stopped() {
                     return Ok(());
                 }
-                let Some(v) = sample(self.video, VIDEO)? else {
+                let Some(v) = sample(self.video, VIDEO, |mt| {
+                    self.image = ImageLayout::read(mt, (self.image.w, self.image.h))?;
+                    Ok(())
+                })?
+                else {
                     if self.frames == 0 {
                         return Err(DECODE);
                     }
@@ -545,7 +569,13 @@ impl Pipeline<'_> {
                     if self.worker.stopped() {
                         return Ok(());
                     }
-                    let Some(a) = sample(self.separate.unwrap_or(self.video), AUDIO)? else {
+                    let Some(a) = sample(self.separate.unwrap_or(self.video), AUDIO, |mt| {
+                        if pcm_format(mt)? != self.pcm {
+                            return Err(T::Format);
+                        }
+                        Ok(())
+                    })?
+                    else {
                         audio_end = true;
                         break;
                     };
