@@ -12,19 +12,16 @@
   <a href="#build">Build</a>
 </p>
 
-# Browse with your account. Watch in Rust.
+# One click from your feed to the player
 
-Open ForTube and pick a video from your YouTube feed. Click **Video only** to move the current video to the Rust player in the same window. No copying a URL or signing in a second time. ForTube waits for its WebView2 processes to exit before it starts decoding.
+Open a video in ForTube and click **Video only**. The current YouTube player fills the window while the app checks whether it can switch to Rust. No links to paste or second sign-in.
 
-| In the app | What you get |
+| Player label | What happens |
 | --- | --- |
-| **Full YouTube** | Your feed, search, subscriptions and the official Google sign-in page in a dedicated WebView2 profile. |
-| **Video only** | The video fills the window down to a compact playback bar. ForTube uses Windows codecs, a Rust playback loop and a small set of reusable buffers. |
-| **Fullscreen** | The entire current monitor. Press **Esc** to restore the previous size and position. |
-| **Processes** | A native review of background applications. Launching Fortnite can open this tab automatically. |
+| **Rust** | The app decoded a frame and audio from a compatible stream. WebView2 exits before playback transfers to Rust. |
+| **YouTube / WebView2** | The site keeps playing in the same window with its own controls. This uses browser memory and avoids losing your video when a direct stream fails. |
 
-> [!IMPORTANT]
-> Native playback requires a compatible, directly available MP4 stream. Support varies by video, region, account and YouTube’s current player. If a stream is unavailable, choose **Full YouTube** to return to the site. ForTube never silently starts a second browser to play it.
+**Fullscreen** fills your monitor in either mode. Press **Esc** to restore the previous window. Choose **Full YouTube** to return to the page. A video that requires sign-in or is unavailable on YouTube keeps those requirements.
 
 ## Language
 
@@ -34,7 +31,7 @@ ForTube checks your Windows display language at launch. Russian Windows uses Rus
 
 1. On Windows 10 or 11 x64, exit the old ForTube instance from the tray and replace **ForTube.exe**. Open the new file normally. Keep the same path if you use Windows startup.
 2. Use YouTube’s sign-in button. ForTube reuses the 2.1 profile on every launch. The profile lives in `%LOCALAPPDATA%\ForTube\WebProfile`. Google controls session lifetime and [can restrict embedded sign-in](https://support.google.com/accounts/answer/7675428?hl=en).
-3. Start a video on YouTube. Click **Video only** above the player. ForTube takes the video ID, time, pause state and volume when available, then closes the web controller. The native player seeks to the nearest whole second when supported.
+3. Start a video on YouTube. Click **Video only** above the player. ForTube checks the video ID, current time, pause state and volume before switching. If the check fails, the page stays open.
 4. Click **Fullscreen** for borderless video. Click **Full YouTube** in the control bar to return to the same watch page at the current position. Closing the window unloads the player and leaves the watcher in the tray when available.
 
 **Requirements.** The site needs [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If it is missing, ForTube offers WinGet and an official installer link. Chrome and the Edge browser are optional. The native engine uses Windows Media Foundation with H.264 and AAC support.
@@ -54,30 +51,19 @@ ForTube checks your Windows display language at launch. Russian Windows uses Rus
 | **F** or **F11** | Toggle native fullscreen |
 | **Esc** | Leave fullscreen. In the windowed Rust player, return to YouTube. |
 
-The full YouTube site keeps its own controls. In native mode, click the timeline to seek. Use **•••** or the tray menu for game detection, pinning and startup.
+These shortcuts apply to the Rust player. YouTube keeps its own controls in compatibility mode. In native mode, click the timeline to seek. Use **•••** or the tray menu for game detection, pinning and startup.
 
 ## Memory
 
-The site and the native decoder have separate lifetimes. ForTube listens for the WebView2 browser exit event and checks the process handles it opened for its own profile. Other apps using WebView2 are left alone. While minimized or on the process tab, the decoder skips converting unseen frames. Audio can continue.
+The Rust player probes up to three compatible sources for a few seconds. During this check, WebView2 and the silent probe can briefly use memory together. The app waits for its own browser exit notification and process handles before presenting native video or playing audio. When minimized or on the process tab, the decoder skips converting unseen frames.
 
-### Windows checks
-
-[ForTube 3.1 on Windows x64](https://github.com/Asta7777777/fortube/actions/runs/52511604049) played the same [720p test clip](tests/clock.mp4) from disk and over HTTPS. In each run, the test checked that every observed WebView2 process exited before native playback began. It also toggled fullscreen, sought to eight seconds and confirmed that a local storage marker survived a browser restart.
-
-| Clip source | WebView2 processes closed | Time to playback | Mean working set | Peak working set |
-| --- | ---: | ---: | ---: | ---: |
-| Local file, English UI | 6 | 2.27 s | 57.8 MiB | 59.1 MiB |
-| HTTPS stream, Russian UI | 6 | 1.74 s | 64.8 MiB | 66.1 MiB |
-
-The test selected **Video only** at 2 seconds and timed the switch until a native frame reached 2.2 seconds. Memory samples cover the next three seconds of the ForTube test process on a runner without an audio output device. The full site can use hundreds of megabytes.
-
-The separate live YouTube check reached a sign-in prompt on the hosted runner. ForTube closed its browser and offered to return to the site. We could not verify signed-in playback or measure memory use for an actual YouTube stream.
+The compatibility player keeps the existing WebView2 instance. Its footer shows the combined working sets of ForTube and its browser processes when available. This can be hundreds of megabytes. The app requests the low memory target from WebView2. Choose **Unload** to stop playback and release the browser.
 
 ### Compatible videos
 
-The Rust player accepts directly supplied H.264 MP4 video up to 720p and 30 fps with AAC audio. It can use either a combined file or a separate audio stream. If the current page offers no suitable URL, ForTube can check the public watch page for the same ID without sending account cookies. Signed media URLs stay in memory and go directly to Windows for playback. ForTube does not compute signatures, import cookies, store passwords or implement DRM playback. A short script in the Rust application reads the currently selected video’s playback state and compatible stream descriptions when you switch.
+The native decoder checks direct MP4 sources up to 720p and 30 fps, including combined streams and separate AAC audio. H.264, VP9 and AV1 support depends on installed Windows codecs. Only URLs supplied by the selected video are used. ForTube does not compute signatures, copy account cookies or passwords, or implement DRM playback.
 
-Keep using the full YouTube page for live streams, protected or restricted videos, unsupported codecs, comments, captions and account-specific features. Native playback does not sync YouTube watch history. The search field remains available in site mode.
+A small script reads the current playback state and temporarily sizes the existing YouTube player to the window. It restores the page when you return. The site handles streams that require its own player, including live video. Native playback does not sync YouTube watch history. If a native stream fails after switching, the app opens the watch page at the last displayed position.
 
 <details>
 <summary>See the unloaded player and shortcuts</summary>

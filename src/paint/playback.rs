@@ -1,4 +1,5 @@
 use super::*;
+pub const WEB_BAR: i32 = 42;
 const FOOTER: i32 = 82;
 pub fn picture(w: i32, h: i32, dpi: i32, full: bool) -> RECT {
     RECT {
@@ -9,6 +10,42 @@ pub fn picture(w: i32, h: i32, dpi: i32, full: bool) -> RECT {
     }
 }
 impl Canvas<'_> {
+    fn web_controls(&mut self) {
+        use Action::*;
+        let (w, h, v) = (self.w, self.h, self.v);
+        let y = h - WEB_BAR;
+        self.fill(0, y - 1, w + 1, WEB_BAR + 2, INK);
+        self.label(16, y, 98, WEB_BAR, "YouTube", 16, WHITE, 650, 0);
+        let status = if v.loading {
+            T::CheckingStream.get().to_owned()
+        } else if let Some(web) = v.runtime {
+            format!("WebView2    /    {}", ram(web.saturating_add(v.native)))
+        } else {
+            "WebView2".into()
+        };
+        self.label(116, y, w - 460, WEB_BAR, &status, 14, 0xbfbad9, 550, 0);
+        self.button(Menu, w - 337, y, 49, WEB_BAR, "•••", INK, WHITE);
+        self.button(
+            Mode,
+            w - 288,
+            y,
+            138,
+            WEB_BAR,
+            T::FullSite.get(),
+            DARK,
+            WHITE,
+        );
+        self.button(
+            Expand,
+            w - 150,
+            y,
+            150,
+            WEB_BAR,
+            T::Fullscreen.get(),
+            INK,
+            LIME,
+        );
+    }
     fn controls(&mut self) {
         use Action::*;
         let (w, h, v) = (self.w, self.h, self.v);
@@ -161,6 +198,13 @@ pub unsafe fn playback(
         v,
         map: vec![],
     };
+    if v.web_video {
+        if !full {
+            c.web_controls();
+        }
+        *map = c.map;
+        return;
+    }
     let Some(f) = v.frame.as_ref() else {
         c.waiting();
         *map = c.map;

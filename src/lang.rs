@@ -85,10 +85,8 @@ strings! {
     Denied => ("This video requires the full YouTube site.", "Для этого видео нужен обычный YouTube."),
     NoStream => ("YouTube did not provide a compatible MP4 stream.", "YouTube не предоставил совместимый MP4-поток."),
     VideoChanged => ("The video changed. Open it again on YouTube.", "Ролик сменился. Открой его в YouTube ещё раз."),
-    Consent => ("YouTube may require sign-in or consent to open this video.", "YouTube не открыл видео. Возможно, требуется вход или согласие."),
-    Network => ("Could not connect to YouTube. Check your connection.", "Не удалось подключиться к YouTube. Проверь интернет."),
     ResponseLimit => ("The YouTube response was too large.", "Слишком большой ответ YouTube."),
-    BadMedia => ("Could not open this stream. An H.264 MP4 stream is required.", "Не удалось открыть поток. Нужен доступный MP4 с кодеком H.264."),
+    BadMedia => ("This stream could not be opened.", "Не удалось открыть поток."),
     Decode => ("Could not decode the video. Check your Windows codecs.", "Не удалось декодировать видео. Проверь кодеки Windows."),
     Read => ("The stream was interrupted. Open the video again.", "Поток прервался. Открой видео ещё раз."),
     Seek => ("This stream does not support seeking.", "Этот поток не поддерживает перемотку."),
@@ -145,9 +143,8 @@ strings! {
     Fullscreen => ("Fullscreen", "На весь экран"),
     ModeTitle => ("ForTube     /     Video only", "ForTube     /     Только видео"),
     Closing => ("Closing WebView2…", "Закрываю WebView2…"),
+    CheckingStream => ("Checking stream…", "Проверяю поток…"),
     Opening => ("Opening video…", "Открываю видео…"),
-    Timeout => ("WebView2 is still running. Playback did not start.", "WebView2 не завершился. Плеер не запущен."),
-    NoFrames => ("No video frames are available.", "Нет кадров для воспроизведения."),
 }
 #[cfg(test)]
 mod tests {

@@ -3,7 +3,7 @@
 use crate::lang::Text as T;
 use crate::{
     sound::Output,
-    youtube::{self, Outcome, Playback},
+    youtube::{Outcome, Playback, Source},
 };
 use std::{
     ptr::null_mut,
@@ -40,13 +40,18 @@ const SEEK: T = T::Seek;
 const LIMIT: usize = 1920 * 1088 * 4;
 static SESSION: Mutex<()> = Mutex::new(());
 pub enum Command {
+    Begin {
+        position: u64,
+        paused: bool,
+        volume: u8,
+    },
     Pause(bool),
     Volume(u8),
     Seek(u64),
     Stop,
 }
 pub enum Event {
-    Open {
+    Ready {
         title: String,
         duration: u64,
         sound: bool,
@@ -97,6 +102,7 @@ impl Drop for Player {
     }
 }
 struct Worker {
+    ready: std::cell::Cell<bool>,
     hwnd: usize,
     tx: Sender<Event>,
     rx: Receiver<Command>,
@@ -138,6 +144,7 @@ pub fn start(hwnd: HWND, input: Playback) -> Player {
     let spare = Arc::new(Mutex::new(Vec::new()));
     let visible = Arc::new(AtomicBool::new(true));
     let worker = Worker {
+        ready: std::cell::Cell::new(false),
         visible: visible.clone(),
         spare: spare.clone(),
         hwnd: hwnd as usize,
@@ -147,7 +154,7 @@ pub fn start(hwnd: HWND, input: Playback) -> Player {
         cancel: cancel.clone(),
     };
     std::thread::spawn(move || {
-        let Ok(_active) = SESSION.lock() else { return };
+        let _active = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         if !worker.stopped() {
             if let Err(e) = run(&worker, input) {
                 worker.event(Event::Failed(e))
@@ -284,21 +291,36 @@ unsafe fn sample(r: &IMFSourceReader, id: u32) -> Outcome<Option<Sample>> {
     Err(READ)
 }
 fn run(worker: &Worker, input: Playback) -> Outcome<()> {
-    let Playback {
-        clip,
-        source,
-        paused,
-        volume,
-    } = input;
-    let from = u64::from(clip.start) * 1000;
-    let source = match source {
-        Some(s) => s,
-        None => youtube::open(&clip)?,
-    };
+    let mut error = BAD_MEDIA;
+    for source in input.sources {
+        if worker.stopped() {
+            return Ok(());
+        }
+        match try_source(worker, source, input.position, &input.title, input.volume) {
+            Ok(()) => return Ok(()),
+            Err(e) if worker.ready.get() => return Err(e),
+            Err(e) => {
+                #[cfg(test)]
+                println!("PROBE rejected={e:?}");
+                error = e;
+            }
+        }
+    }
+    Err(error)
+}
+
+fn try_source(worker: &Worker, source: Source, from: u64, title: &str, volume: u8) -> Outcome<()> {
     // The test target can exercise the same pattern over the network.
     // The shipping binary never accepts a test path or an arbitrary URL.
     #[cfg(test)]
-    let path = if source.video == "https://fixture.googlevideo.com/videoplayback?fixture=clock" {
+    let path = if source.video == "https://fixture.googlevideo.com/videoplayback?fixture=missing" {
+        println!("PROBE fixture=missing");
+        std::env::current_dir()
+            .unwrap()
+            .join("tests/unreadable-test.mp4")
+            .to_string_lossy()
+            .into_owned()
+    } else if source.video == "https://fixture.googlevideo.com/videoplayback?fixture=clock" {
         if let Ok(revision) = std::env::var("FORTUBE_CLOCK_COMMIT") {
             assert!(revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()));
             println!("HANDOFF fixture=HTTPS");
@@ -320,7 +342,6 @@ fn run(worker: &Worker, input: Playback) -> Outcome<()> {
     let path = source.video;
     let url = HSTRING::from(path);
     let extra = source.audio;
-    let title = source.title;
     if worker.stopped() {
         return Ok(());
     }
@@ -363,11 +384,11 @@ fn run(worker: &Worker, input: Playback) -> Outcome<()> {
             let _ = audio.SetStreamSelection(AUDIO, false);
             None
         };
-        worker.event(Event::Open {
-            title,
-            duration,
-            sound: sound.is_some(),
-        });
+        // A missing audio track or output must not replace a working site
+        // player with a silent video. The Windows test VM has no audio device.
+        if !has_audio || (!cfg!(test) && sound.is_none()) {
+            return Err(DECODE);
+        }
         let mut pipeline = Pipeline {
             video: &video,
             separate: separate.as_ref(),
@@ -380,7 +401,7 @@ fn run(worker: &Worker, input: Playback) -> Outcome<()> {
             frames: 0,
             packets: 0,
         };
-        pipeline.play(from, paused)
+        pipeline.play(from, title)
     }
 }
 struct Pipeline<'a> {
@@ -411,7 +432,8 @@ impl Pipeline<'_> {
         }
         Ok(())
     }
-    unsafe fn play(&mut self, mut start: u64, mut start_paused: bool) -> Outcome<()> {
+    unsafe fn play(&mut self, mut start: u64, title: &str) -> Outcome<()> {
+        let mut start_paused = false;
         let mut reset = start > 0;
         'session: loop {
             if self.worker.stopped() {
@@ -460,6 +482,9 @@ impl Pipeline<'_> {
                         snd.pause(true);
                     }
                 }
+                // Hold a small PCM lead in memory. Do not write to waveOut
+                // until the UI has confirmed the old browser is gone.
+                let mut pending_pcm = Vec::new();
                 while !audio_end && audio_until <= v.ms.saturating_add(100) {
                     if self.worker.stopped() {
                         return Ok(());
@@ -473,7 +498,12 @@ impl Pipeline<'_> {
                         continue;
                     }
                     self.packets += 1;
-                    if let Some(snd) = &mut self.sound {
+                    if !self.worker.ready.get() {
+                        if pending_pcm.len() >= 32 {
+                            return Err(DECODE);
+                        }
+                        pending_pcm.push(a.data);
+                    } else if let Some(snd) = &mut self.sound {
                         snd.push(a.data, self.volume);
                     }
                 }
@@ -509,7 +539,7 @@ impl Pipeline<'_> {
                         }
                     };
                     match cmd {
-                        Command::Stop => return Ok(()),
+                        Command::Stop | Command::Begin { .. } => return Ok(()),
                         Command::Volume(v) => self.volume = v,
                         Command::Seek(t) => {
                             start = t;
@@ -551,6 +581,45 @@ impl Pipeline<'_> {
                     .convert(&v.data, w, h, pitch, storage)
                     .ok_or(DECODE)?;
                 drop(v.data);
+                if !self.worker.ready.get() {
+                    if pending_pcm.is_empty() || self.worker.stopped() {
+                        return Err(DECODE);
+                    }
+                    self.worker.ready.set(true);
+                    self.worker.event(Event::Ready {
+                        title: title.into(),
+                        duration: self.duration,
+                        sound: self.sound.is_some(),
+                    });
+                    // A preview never emits frames or sound, even when the
+                    // user cancels or the UI is slow to tear the browser down.
+                    let Ok(Command::Begin {
+                        position,
+                        paused: play_paused,
+                        volume,
+                    }) = self.worker.rx.recv_timeout(Duration::from_secs(22))
+                    else {
+                        return Err(READ);
+                    };
+                    if self.worker.stopped() {
+                        return Ok(());
+                    }
+                    start_paused = play_paused;
+                    self.volume = volume;
+                    if start.abs_diff(position) > 450 {
+                        start = position;
+                        reset = true;
+                        self.frames = 0;
+                        continue 'session;
+                    }
+                    *base = Instant::now();
+                    if let Some(snd) = &mut self.sound {
+                        snd.pause(start_paused);
+                        for pcm in pending_pcm {
+                            snd.push(pcm, self.volume);
+                        }
+                    }
+                }
                 self.worker.frame(Frame {
                     pixels,
                     w: self.image.w,

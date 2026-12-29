@@ -1,69 +1,21 @@
-//! Hand off one existing video, never a browser session. Only unchanged,
-//! directly supplied MP4 URLs are accepted. No signature or DRM handling.
-use crate::engine::Clip;
-use crate::lang::Text as T;
+//! Only direct URLs from the currently playing document are candidates.
+//! Keep the official player when the page doesn't supply a usable stream.
+use crate::{engine::Clip, lang::Text as T};
 use serde_json::Value;
-pub type Outcome<T> = Result<T, crate::lang::Text>;
-
+pub type Outcome<A> = Result<A, T>;
 pub struct Source {
     pub video: String,
     pub audio: Option<String>,
-    pub title: String,
 }
 pub struct Playback {
     pub clip: Clip,
+    pub position: u64,
     pub paused: bool,
     pub volume: u8,
-    pub source: Option<Source>,
+    pub title: String,
+    pub sources: Vec<Source>,
 }
-const DENIED: T = T::Denied;
-const UNAVAILABLE: T = T::NoStream;
-pub const MAX_HEIGHT: u64 = 720;
 
-// A page may navigate during ExecuteScript. Never start a different video or
-// apply a stale timestamp to the requested ID.
-pub fn transfer(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback> {
-    let mut paused = false;
-    let mut volume = volume;
-    let mut source = None;
-    if response.len() <= 512 * 1024 {
-        if let Ok(v) = serde_json::from_str::<Value>(response) {
-            if let Some(id) = v["videoDetails"]["videoId"].as_str() {
-                if id != clip.id {
-                    return Err(T::VideoChanged);
-                }
-                if let Some(t) = v["time"].as_f64().filter(|t| (0.0..86400.0).contains(t)) {
-                    clip.start = t as u32;
-                }
-                paused = v["paused"].as_bool().unwrap_or(false);
-                if let Some(level) = v["volume"].as_u64().filter(|n| *n <= 100) {
-                    volume = level as u8;
-                }
-                match supplied(&v, &clip, MAX_HEIGHT) {
-                    Ok(found) => source = Some(found),
-                    Err(UNAVAILABLE) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-    }
-    Ok(Playback {
-        clip,
-        source,
-        paused,
-        volume,
-    })
-}
-fn object(s: &str) -> Option<Value> {
-    let data = s.trim_start();
-    if !data.starts_with('{') {
-        return None;
-    }
-    serde_json::Deserializer::from_str(data)
-        .into_iter::<Value>()
-        .next()?
-        .ok()
-}
 fn media_url(s: &str) -> bool {
     let Some((host, path)) = s.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
         return false;
@@ -78,45 +30,17 @@ fn media_url(s: &str) -> bool {
         && s.len() < 16384
         && s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
-fn watch(doc: &str, c: &Clip, max_height: u64) -> Outcome<Source> {
-    let marker = "ytInitialPlayerResponse";
-    let v = doc
-        .split(marker)
-        .skip(1)
-        .take(8)
-        .find_map(|tail| {
-            let rest = tail
-                .trim_start()
-                .strip_prefix('=')
-                .or_else(|| tail.strip_prefix("\"] ="))?;
-            object(rest)
-        })
-        .ok_or(T::Consent)?;
-    supplied(&v, c, max_height)
-}
-fn supplied(v: &Value, c: &Clip, max_height: u64) -> Outcome<Source> {
-    match v["playabilityStatus"]["status"].as_str() {
-        Some("OK") => {}
-        None => return Err(UNAVAILABLE),
-        _ => return Err(DENIED),
-    }
-    let details = &v["videoDetails"];
-    if details["videoId"].as_str() != Some(&c.id)
-        || details["isPrivate"] == true
-        || details["isLive"] == true
-    {
-        return Err(DENIED);
-    }
-    let mut combined = None;
-    let mut video = None;
+
+// Prefer the best 720p-or-lower source. Reserve a retry for an independent
+// combined MP4, so a failed adaptive audio request cannot take it down too.
+fn candidates(data: &Value) -> Vec<Source> {
+    let mut tracks = Vec::new();
     let mut audio = None;
-    let data = &v["streamingData"];
     for kind in ["formats", "adaptiveFormats"] {
-        for f in data[kind].as_array().into_iter().flatten() {
-            if f.get("drmFamilies").is_some()
-                || f.get("drmTrackType").is_some()
-                || f.get("signatureCipher").is_some()
-                || f.get("cipher").is_some()
+        for f in data[kind].as_array().into_iter().flatten().take(32) {
+            if ["drmFamilies", "drmTrackType", "signatureCipher", "cipher"]
+                .iter()
+                .any(|k| f.get(*k).is_some())
             {
                 continue;
             }
@@ -125,38 +49,77 @@ fn supplied(v: &Value, c: &Clip, max_height: u64) -> Outcome<Source> {
             };
             let mime = f["mimeType"].as_str().unwrap_or("");
             if mime.starts_with("audio/mp4") && mime.contains("mp4a") {
-                audio.get_or_insert(url);
+                if audio.is_none() || f["audioTrack"]["audioIsDefault"] == true {
+                    audio = Some(url);
+                }
                 continue;
             }
-            if !mime.starts_with("video/mp4") || !mime.contains("avc1") {
+            if !mime.starts_with("video/mp4")
+                || !["avc1", "vp09", "av01"].iter().any(|c| mime.contains(c))
+            {
                 continue;
             }
-            let Some(h) = f["height"].as_u64().filter(|&v| v > 0 && v <= max_height) else {
+            let Some(h) = f["height"].as_u64().filter(|v| (1..=720).contains(v)) else {
                 continue;
             };
             if f["fps"].as_u64().unwrap_or(30) > 30 {
                 continue;
             }
-            let best = if kind == "formats" && mime.contains("mp4a") {
-                &mut combined
-            } else {
-                &mut video
-            };
-            if best.is_none_or(|(old, _)| h > old) {
-                *best = Some((h, url))
-            }
+            tracks.push((h, mime.contains("mp4a"), mime.contains("avc1"), url));
         }
     }
-    let (_, url, other) = match (combined, video, audio) {
-        (base, Some((h, url)), Some(a)) if base.is_none_or(|(height, _)| h > height) => {
-            (h, url, Some(a.to_owned()))
+    tracks.retain(|(_, muxed, _, _)| *muxed || audio.is_some());
+    tracks.sort_by_key(|(h, muxed, h264, _)| std::cmp::Reverse((*h, *muxed, *h264)));
+    if tracks.first().is_some_and(|t| !t.1) {
+        if let Some(i) = tracks.iter().position(|t| t.1) {
+            tracks.swap(1, i);
         }
-        (Some((h, url)), _, _) => (h, url, None),
-        _ => return Err(UNAVAILABLE),
-    };
-    Ok(Source {
-        video: url.into(),
-        audio: other,
+    }
+    let mut sources: Vec<Source> = vec![];
+    for (_, muxed, _, url) in tracks {
+        if sources.iter().any(|s| s.video == url) {
+            continue;
+        }
+        sources.push(Source {
+            video: url.into(),
+            audio: if muxed { None } else { audio.map(String::from) },
+        });
+        if sources.len() == 3 {
+            break;
+        }
+    }
+    sources
+}
+
+pub fn transfer(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback> {
+    if response.len() > 512 * 1024 {
+        return Err(T::ResponseLimit);
+    }
+    let v: Value = serde_json::from_str(response).map_err(|_| T::NoStream)?;
+    let details = &v["videoDetails"];
+    if details["videoId"].as_str() != Some(&clip.id) {
+        return Err(T::VideoChanged);
+    }
+    if v["playabilityStatus"]["status"] != "OK"
+        || details["isPrivate"] == true
+        || details["isLive"] == true
+    {
+        return Err(T::Denied);
+    }
+    let sources = candidates(&v["streamingData"]);
+    if sources.is_empty() {
+        return Err(T::NoStream);
+    }
+    let position = v["time"]
+        .as_f64()
+        .filter(|t| (0.0..86400.0).contains(t))
+        .map(|s| (s * 1000.0) as u64)
+        .unwrap_or(u64::from(clip.start) * 1000);
+    clip.start = (position / 1000) as u32;
+    Ok(Playback {
+        clip,
+        position,
+        sources,
         title: details["title"]
             .as_str()
             .unwrap_or("YouTube")
@@ -164,189 +127,115 @@ fn supplied(v: &Value, c: &Clip, max_height: u64) -> Outcome<Source> {
             .filter(|c| !c.is_control())
             .take(160)
             .collect(),
+        paused: v["paused"].as_bool().unwrap_or(false),
+        volume: v["volume"]
+            .as_u64()
+            .filter(|n| *n <= 100)
+            .map(|n| n as u8)
+            .unwrap_or(volume),
     })
-}
-#[cfg(windows)]
-pub fn open(c: &Clip) -> Outcome<Source> {
-    let page = fetch(&format!("/watch?v={}", c.id))?;
-    watch(&page, c, MAX_HEIGHT)
-}
-#[cfg(windows)]
-fn fetch(path: &str) -> Outcome<String> {
-    use crate::monitor::wide;
-    use std::ptr::{null, null_mut};
-    use windows_sys::{w, Win32::Networking::WinHttp::*};
-    struct H(*mut std::ffi::c_void);
-    impl Drop for H {
-        fn drop(&mut self) {
-            unsafe {
-                if !self.0.is_null() {
-                    WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-    const NETWORK: T = T::Network;
-    const LIMIT: usize = 6 * 1024 * 1024;
-    unsafe {
-        let sess = H(WinHttpOpen(
-            w!("ForTube/3.1 (Windows)"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        ));
-        if sess.0.is_null() || WinHttpSetTimeouts(sess.0, 6000, 6000, 8000, 10000) == 0 {
-            return Err(NETWORK);
-        }
-        let conn = H(WinHttpConnect(sess.0, w!("www.youtube.com"), 443, 0));
-        if conn.0.is_null() {
-            return Err(NETWORK);
-        }
-        let req = H(WinHttpOpenRequest(
-            conn.0,
-            w!("GET"),
-            wide(path).as_ptr(),
-            null(),
-            null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        ));
-        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        if req.0.is_null()
-            || WinHttpSetOption(
-                req.0,
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                (&never as *const u32).cast(),
-                4,
-            ) == 0
-            || WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
-            || WinHttpReceiveResponse(req.0, null_mut()) == 0
-        {
-            return Err(NETWORK);
-        }
-        let mut status = 0u32;
-        let mut size = 4;
-        if WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut status as *mut u32).cast(),
-            &mut size,
-            null_mut(),
-        ) == 0
-        {
-            return Err(NETWORK);
-        }
-        if status != 200 {
-            return Err(DENIED);
-        }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 32768];
-        loop {
-            let mut used = 0;
-            if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut used) == 0 {
-                return Err(NETWORK);
-            }
-            if used == 0 {
-                break;
-            }
-            if out.len() + used as usize > LIMIT {
-                return Err(T::ResponseLimit);
-            }
-            out.extend_from_slice(&buf[..used as usize]);
-        }
-        String::from_utf8(out).map_err(|_| NETWORK)
-    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::clip;
-    const URL: &str = "https://r1.example.googlevideo.com/videoplayback?expire=1&x=abc";
+    use serde_json::json;
+    const PREFIX: &str = "https://r1.example.googlevideo.com/videoplayback?expire=1&x=";
     fn c() -> Clip {
-        clip("https://youtu.be/01a_bcDdE-2?t=31").unwrap()
+        crate::engine::clip("https://youtu.be/01a_bcDdE-2?t=31").unwrap()
     }
-    fn page(status: &str, url: &str) -> String {
-        let d = serde_json::json!({"playabilityStatus":{"status":status},"videoDetails":{"videoId":c().id,"title":"Test"},"streamingData":{"formats":[{"height":360,"url":url,"mimeType":"video/mp4; codecs=\"avc1, mp4a\""}]}});
-        format!("<script>var ytInitialPlayerResponse = {d};</script>")
-    }
-    #[test]
-    fn direct_unchanged() {
-        let src = watch(&page("OK", URL), &c(), 720).unwrap();
-        assert_eq!(src.video, URL);
-        assert!(src.audio.is_none());
-
-        assert!(watch(&page("OK", URL), &c(), 240).is_err());
+    fn page() -> Value {
+        json!({"videoDetails":{"videoId":c().id,"title":"Test"},"playabilityStatus":{"status":"OK"},
+        "streamingData":{"formats":[{"height":360,"url":format!("{PREFIX}combined"),"mimeType":"video/mp4; codecs=\"avc1, mp4a\""}],
+        "adaptiveFormats":[{"height":1080,"url":format!("{PREFIX}big"),"mimeType":"video/mp4; codecs=\"avc1\""},
+        {"height":720,"url":format!("{PREFIX}video"),"mimeType":"video/mp4; codecs=\"avc1\""},
+        {"url":format!("{PREFIX}audio"),"mimeType":"audio/mp4; codecs=\"mp4a\""}]}})
     }
     #[test]
-    fn refuses_restricted_and_foreign() {
+    fn tries_a_combined_stream_if_adaptive_fails() {
+        let mut v = page();
+        let data = &mut v["streamingData"];
+        let choices = candidates(data);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].video, format!("{PREFIX}video"));
         assert_eq!(
-            watch(&page("LOGIN_REQUIRED", URL), &c(), 720).err(),
-            Some(DENIED)
+            choices[0].audio.as_ref().unwrap(),
+            &format!("{PREFIX}audio")
         );
-        assert!(watch(
-            &page("OK", URL).replace("\"url\"", "\"signatureCipher\""),
-            &c(),
-            720
-        )
-        .is_err());
-        for url in [
+        assert_eq!(choices[1].video, format!("{PREFIX}combined"));
+        assert!(choices[1].audio.is_none());
+        data["adaptiveFormats"][2]["mimeType"] = "audio/webm".into();
+        assert_eq!(candidates(data).len(), 1);
+        assert!(candidates(data)[0].audio.is_none());
+    }
+    #[test]
+    fn fallback_on_missing_mismatched_live_and_restricted_video() {
+        for raw in ["null", "{}", "", r#"{"time":100}"#] {
+            assert!(transfer(c(), raw, 80).is_err());
+        }
+        let mut v = page();
+        v["videoDetails"]["videoId"] = "abcdefghijk".into();
+        assert_eq!(
+            transfer(c(), &v.to_string(), 80).err(),
+            Some(T::VideoChanged)
+        );
+        for key in ["isPrivate", "isLive"] {
+            let mut v = page();
+            v["videoDetails"][key] = true.into();
+            assert_eq!(transfer(c(), &v.to_string(), 80).err(), Some(T::Denied));
+        }
+        let mut v = page();
+        v["playabilityStatus"]["status"] = "LOGIN_REQUIRED".into();
+        assert_eq!(transfer(c(), &v.to_string(), 80).err(), Some(T::Denied));
+    }
+    #[test]
+    fn rejects_foreign_and_protected_urls() {
+        let mut v = page();
+        v["streamingData"]["adaptiveFormats"] = Value::Null;
+        for key in ["signatureCipher", "cipher", "drmFamilies", "drmTrackType"] {
+            let mut bad = v.clone();
+            bad["streamingData"]["formats"][0][key] = "x".into();
+            assert!(transfer(c(), &bad.to_string(), 80).is_err());
+        }
+        for u in [
             "https://googlevideo.com.evil.example/video",
             "https://example.org@a.googlevideo.com/videoplayback?t=2",
             "file:///tmp/x",
+            "blob:https://www.youtube.com/a",
         ] {
-            assert!(watch(&page("OK", url), &c(), 720).is_err())
+            v["streamingData"]["formats"][0]["url"] = u.into();
+            assert!(transfer(c(), &v.to_string(), 80).is_err());
         }
     }
     #[test]
-    fn quality_limit_always_keeps_audio() {
-        let v = serde_json::json!({
-            "playabilityStatus":{"status":"OK"},
-            "videoDetails":{"videoId":c().id,"title":"Test"},
-            "streamingData":{
-                "formats":[{"height":360,"url":format!("{URL}&combined"),"mimeType":"video/mp4; codecs=\"avc1, mp4a\""}],
-                "adaptiveFormats":[
-                    {"height":1080,"url":format!("{URL}&big"),"mimeType":"video/mp4; codecs=\"avc1\""},
-                    {"height":720,"url":format!("{URL}&video"),"mimeType":"video/mp4; codecs=\"avc1\""},
-                    {"url":format!("{URL}&audio"),"mimeType":"audio/mp4; codecs=\"mp4a\""}
-                ]
-            }
-        });
-        let page = format!("var ytInitialPlayerResponse = {v};");
-        let eco = watch(&page, &c(), 360).unwrap();
-        assert!(eco.video.ends_with("&combined") && eco.audio.is_none());
-        let balanced = watch(&page, &c(), 720).unwrap();
-        assert!(balanced.video.ends_with("&video"));
-        assert!(balanced.audio.unwrap().ends_with("&audio"));
-        let missing = watch(&page.replace("audio/mp4", "audio/webm"), &c(), 720).unwrap();
-        assert!(missing.video.ends_with("&combined"));
+    fn selection_is_bounded_and_deduplicated() {
+        let mut v = page();
+        let track = &v["streamingData"]["formats"][0];
+        let mut many = vec![track.clone(), track.clone()];
+        for i in 0..10 {
+            let mut t = track.clone();
+            t["url"] = format!("{PREFIX}{i}").into();
+            many.push(t);
+        }
+        v["streamingData"]["formats"] = many.into();
+        let result = transfer(c(), &v.to_string(), 80).unwrap();
+        assert_eq!(result.sources.len(), 3);
+        assert_ne!(result.sources[1].video, result.sources[2].video);
     }
     #[test]
-    fn only_the_current_video_is_accepted() {
-        let mut v = serde_json::json!({"time":94.98,"paused":true,"volume":0,"videoDetails":{"videoId":c().id},"playabilityStatus":{"status":"OK"}});
+    fn captures_subsecond_time_pause_and_mute() {
+        let mut v = page();
+        v["time"] = 94.375.into();
+        v["paused"] = true.into();
+        v["volume"] = 0.into();
         let p = transfer(c(), &v.to_string(), 80).unwrap();
-        assert_eq!(p.clip.start, 94);
-        assert!(p.paused && p.volume == 0 && p.source.is_none());
-        v["videoDetails"]["videoId"] = "abcdefghijk".into();
-        assert!(transfer(c(), &v.to_string(), 80).is_err());
-        assert_eq!(transfer(c(), "null", 80).unwrap().clip.start, 31);
+        assert_eq!((p.clip.start, p.position, p.volume), (94, 94375, 0));
+        assert!(p.paused);
     }
     #[test]
-    fn handoff_preserves_ready_urls_without_modifying_them() {
-        let j = page("OK", URL);
-        let doc = j
-            .split_once(" = ")
-            .unwrap()
-            .1
-            .split_once(";</script>")
-            .unwrap()
-            .0;
-        assert_eq!(transfer(c(), doc, 80).unwrap().source.unwrap().video, URL);
-        assert!(transfer(c(), &doc.replace("OK", "LOGIN_REQUIRED"), 80).is_err());
-        assert!(transfer(c(), &doc.replace("url", "signatureCipher"), 80)
-            .unwrap()
-            .source
-            .is_none());
+    fn permits_mp4_with_optional_windows_codecs() {
+        for codec in ["av01", "vp09"] {
+            let page = page().to_string().replace("avc1", codec);
+            assert_eq!(transfer(c(), &page, 80).unwrap().sources.len(), 2);
+        }
     }
 }

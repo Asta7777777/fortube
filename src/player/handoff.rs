@@ -11,9 +11,9 @@ use windows_sys::Win32::{
 // account, cookies, headers, complete player response or any cipher fields.
 // Direct media URLs live just long enough to open the two media sources.
 const SNAPSHOT: &str = r#"(() => {
-    const p = document.getElementById('movie_player');
-    const v = document.querySelector('video.html5-main-video') || p?.querySelector('video');
-    if (!p || p.classList.contains('ad-showing')) return null;
+    const p = document.querySelector('ytd-reel-video-renderer[is-active] #shorts-player') || document.getElementById('movie_player');
+    const v = p?.querySelector('video.html5-main-video') || p?.querySelector('video');
+    if (!p || p.classList.contains('ad-showing') || v?.mediaKeys || v?.ended || (v && v.playbackRate !== 1)) return null;
     const current = p.getPlayerResponse?.();
     const initial = window.ytInitialPlayerResponse;
     const id = p.getVideoData?.()?.video_id || current?.videoDetails?.videoId || initial?.videoDetails?.videoId;
@@ -31,10 +31,11 @@ const SNAPSHOT: &str = r#"(() => {
             !f.drmFamilies && !f.drmTrackType && !f.signatureCipher && !f.cipher &&
             typeof f.url === 'string' && f.url.length < 16384 &&
             /^https:\/\/[a-zA-Z0-9.-]+\.googlevideo\.com\/videoplayback\?/.test(f.url) &&
-            (f.mimeType?.startsWith('audio/mp4') || f.mimeType?.startsWith('video/mp4'))
-        ).slice(0,12).map(({url, mimeType, height, fps}) => ({url, mimeType, height, fps}));
+            (f.mimeType?.startsWith('audio/mp4') || (f.mimeType?.startsWith('video/mp4') && f.height<=720 && (f.fps||30)<=30))
+        ).slice(0,24).map(({url, mimeType, height, fps, audioTrack}) =>
+            ({url, mimeType, height, fps, audioTrack:{audioIsDefault:!!audioTrack?.audioIsDefault}}));
     }
-    const collect = name => streams.flatMap(set => formats(set?.[name])).slice(0,12);
+    const collect = name => streams.flatMap(set => formats(set?.[name])).slice(0,24);
     const time = p.getCurrentTime?.() ?? v?.currentTime;
     return {
         videoDetails:{videoId:id, title:String(d.title||'YouTube').slice(0,160),

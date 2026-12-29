@@ -1,5 +1,6 @@
 //! One lazily created WebView2 controller. All COM references stay on the UI
 //! apartment. Dropping the receiver also cancels a late initialization.
+mod compact;
 mod handoff;
 use crate::{engine, monitor};
 pub use handoff::{Capture, Closing};
@@ -24,6 +25,7 @@ pub const SOURCE: u32 = WM_APP + 20;
 pub const TITLE: u32 = WM_APP + 21;
 pub const SCREEN: u32 = WM_APP + 22;
 pub const KEY: u32 = WM_APP + 23;
+pub const NAVIGATED: u32 = WM_APP + 25;
 pub const FAILED: u32 = WM_APP + 24;
 
 // WebView2 serves this document from memory. It gives the official IFrame
@@ -88,13 +90,25 @@ function ready(frame) {
 const fixture = document.getElementById("movie_player");
 fixture.getVideoData = () => ({video_id: 'ForTube_000'});
 fixture.getCurrentTime = () => 2.3;
+const visits=Number(localStorage.getItem('testVisits') || 0) + 1;
+localStorage.setItem('testVisits',visits);
+const track = name => ({url:'https://fixture.googlevideo.com/videoplayback?fixture='+name,height:720,
+    mimeType:'video/mp4; codecs="avc1, mp4a"'});
+window.variant = visits===1?'retry':'restricted';
 fixture.getPlayerResponse = () => ({
     videoDetails:{videoId:'ForTube_000',title:'ForTube   /   720p'},
-    playabilityStatus:{status:Number(localStorage.getItem('testVisits'))===1?'OK':'LOGIN_REQUIRED'},
-    streamingData:{formats:[{url:'https://fixture.googlevideo.com/videoplayback?fixture=clock',height:720,
-        mimeType:'video/mp4; codecs="avc1, mp4a"'}]}
+    playabilityStatus:{status:window.variant==='restricted'?'LOGIN_REQUIRED':'OK'},
+    streamingData:{formats:window.variant==='retry'?[track('missing'),track('clock')]:
+        window.variant==='missing'?[track('missing')]:[]}
 });
-localStorage.setItem('testVisits', Number(localStorage.getItem('testVisits') || 0) + 1);
+if(visits>1){
+    const src=document.createElement('canvas'), ctx=src.getContext('2d');
+    const video=document.createElement('video');
+    video.className='html5-main-video';video.autoplay=true;video.muted=true;
+    fixture.append(video);window.originalVideo=video;
+    setInterval(()=>{ctx.fillStyle='hsl('+(Date.now()/20%360)+' 80% 60%)';ctx.fillRect(0,0,300,150);},50);
+    video.srcObject=src.captureStream(20);video.play();
+}
 </script>
 <iframe style="width:100vw;height:100vh;border:0" allow="fullscreen" allowfullscreen
  onload="ready(this)"
@@ -263,6 +277,13 @@ impl Player {
         web.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |_, _| {
                 PostMessageW(parent, SOURCE, 0, 0);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        web.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                PostMessageW(parent, NAVIGATED, 0, 0);
                 Ok(())
             })),
             &mut token,
@@ -475,12 +496,15 @@ impl Player {
     }
 
     pub fn test_visits(&self) -> Receiver<String> {
+        self.test_query("Number(localStorage.getItem('testVisits'))")
+    }
+    pub fn test_query(&self, script: &str) -> Receiver<String> {
         assert_eq!(self.title().as_deref(), Some("ForTube fixture"));
         let (tx, rx) = mpsc::channel();
         unsafe {
             self.web
                 .ExecuteScript(
-                    w!("Number(localStorage.getItem('testVisits'))"),
+                    &HSTRING::from(script),
                     &ExecuteScriptCompletedHandler::create(Box::new(move |result, text| {
                         let _ = tx.send(text);
                         result

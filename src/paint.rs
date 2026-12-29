@@ -3,7 +3,7 @@
 mod playback;
 use crate::lang::Text as T;
 use crate::{catalog::APPS, engine::*, monitor::wide};
-pub use playback::{picture, playback};
+pub use playback::{picture, playback, WEB_BAR};
 #[cfg(test)]
 use std::ptr::null_mut;
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
@@ -59,6 +59,7 @@ pub type Map = Vec<(RECT, Action)>;
 pub struct View {
     pub tasks: bool,
     pub lite: bool,
+    pub web_video: bool,
     pub hint: bool,
     pub transition: bool,
     pub title: String,

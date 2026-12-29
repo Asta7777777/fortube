@@ -9,7 +9,6 @@ use crate::{
     native::{self, Command},
     paint::{self, Action, View},
     player::{self, Player},
-    youtube,
 };
 use std::{
     cell::RefCell,
@@ -127,7 +126,9 @@ struct App {
     capture: Option<player::Capture>,
     closing: Option<player::Closing>,
     current: Option<engine::Clip>,
-    staged: Option<youtube::Outcome<youtube::Playback>>,
+    trial: Option<std::time::Instant>,
+    begin: Option<Command>,
+    recover: Option<engine::Clip>,
     unmute: u8,
 }
 impl App {
@@ -184,7 +185,9 @@ impl App {
             capture: None,
             closing: None,
             current: None,
-            staged: None,
+            trial: None,
+            begin: None,
+            recover: None,
             unmute: 80,
         };
         a.layout();
@@ -202,7 +205,6 @@ impl App {
         }
         if enter {
             if self.v.tasks
-                || self.v.transition
                 || (self.player.is_none() && self.v.frame.is_none())
                 || IsWindowVisible(self.hwnd) == 0
             {
@@ -311,11 +313,16 @@ impl App {
                 },
         );
         if let Some(p) = &self.player {
+            let (top, bottom) = if self.v.web_video {
+                (0, r.bottom - s(paint::WEB_BAR))
+            } else {
+                (s(paint::BAR), r.bottom)
+            };
             p.layout(
-                s(paint::BAR),
+                top,
                 r.right,
-                r.bottom,
-                !self.v.tasks && !self.v.lite && IsIconic(self.hwnd) == 0,
+                bottom,
+                !self.v.tasks && (!self.v.lite || self.v.web_video) && IsIconic(self.hwnd) == 0,
             );
         }
         self.scroll(0);
@@ -371,7 +378,7 @@ impl App {
             || self.helper.is_some()
             || self.pending.is_some()
             || self.closing.is_some()
-            || self.v.transition
+            || self.trial.is_some()
         {
             SetTimer(self.hwnd, 2, 110, None);
         } else {
@@ -533,7 +540,11 @@ impl App {
         self.layout();
         self.slow_timer();
         SetForegroundWindow(self.hwnd);
-        if tasks || self.v.lite {
+        if !tasks && self.v.web_video {
+            if let Some(p) = &self.player {
+                p.focus();
+            }
+        } else if tasks || self.v.lite {
             SetFocus(self.hwnd);
         } else if !self.v.active {
             SetFocus(self.edit);
@@ -858,7 +869,7 @@ impl App {
                 self.scroll(if (wp >> 16) as i16 > 0 { -2 } else { 2 })
             }
             WM_LBUTTONDOWN => {
-                if self.v.lite && !self.v.tasks {
+                if self.v.lite && !self.v.web_video && !self.v.tasks {
                     SetFocus(hwnd);
                 }
                 self.press = self.at(lp);
@@ -907,7 +918,8 @@ impl App {
                     }
                 }
             }
-            player::SOURCE if !self.v.lite => {
+            player::SOURCE | player::NAVIGATED => {
+                self.site_changed();
                 if let Some(url) = self.player.as_ref().and_then(Player::source) {
                     self.v.engine.visit(&url);
                     self.v.hint = false;
@@ -923,7 +935,7 @@ impl App {
                     }
                 }
             }
-            player::SCREEN if !self.v.lite => {
+            player::SCREEN if !self.v.lite || self.v.web_video => {
                 if let Some(p) = &self.player {
                     self.fullscreen(p.fullscreen());
                 }
@@ -941,6 +953,11 @@ impl App {
             }
             player::KEY | WM_KEYDOWN if wp == VK_ESCAPE as usize && self.windowed.is_some() => {
                 self.fullscreen(false);
+            }
+            player::KEY | WM_KEYDOWN
+                if wp == VK_ESCAPE as usize && self.v.web_video && !self.v.tasks =>
+            {
+                self.return_to_site();
             }
             WM_TIMER if wp == 2 => self.poll(),
             WM_CLOSE => self.hide(),
@@ -960,7 +977,7 @@ impl App {
                     self.action(Action::Rescan)
                 }
             }
-            WM_KEYDOWN if self.v.lite && !self.v.tasks => match wp as u16 {
+            WM_KEYDOWN if self.v.lite && !self.v.tasks && !self.v.web_video => match wp as u16 {
                 VK_SPACE => self.action(Action::Toggle),
                 VK_LEFT => self.action(Action::Rewind),
                 VK_RIGHT => self.action(Action::Forward),
@@ -1296,8 +1313,13 @@ mod tests {
         wait(|| {
             inspect(|a| {
                 assert!(a.v.problem.is_empty(), "{}", a.v.problem);
-                if a.decoder.is_some() {
-                    assert!(a.closing.is_none() && a.player.is_none() && a.pending.is_none());
+                if a.v.frame.is_some() {
+                    assert!(
+                        a.decoder.is_some()
+                            && a.closing.is_none()
+                            && a.player.is_none()
+                            && a.pending.is_none()
+                    );
                     assert!(handles
                         .iter()
                         .all(|h| WaitForSingleObject(h.0, 0) == WAIT_OBJECT_0));
@@ -1377,20 +1399,57 @@ mod tests {
         });
         assert_eq!(visits.get(), 2);
         println!("HANDOFF playback=ok fullscreen=ok resume=ok profile_after_browser_restart=ok");
-        // On a denied second visit the browser must stay closed until the
-        // user chooses the full site. No public retry for a restricted video.
-        APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Mode));
-        wait(|| inspect(|a| !a.v.loading));
-        inspect(|a| {
-            assert!(a.v.lite && !a.v.problem.is_empty());
+        let query = |script: &str| {
+            let rx = inspect(|a| a.player.as_ref().unwrap().test_query(script));
+            let mut value = None;
+            wait(|| {
+                if value.is_none() {
+                    value = rx.try_recv().ok();
+                }
+                value.is_some()
+            });
+            value.unwrap()
+        };
+        for variant in ["restricted", "missing", "unsupported"] {
+            query(&format!("window.variant='{variant}'"));
+            APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Mode));
+            wait(|| inspect(|a| !a.v.loading));
+            inspect(|a| {
+                assert!(a.v.lite && a.v.web_video && a.v.problem.is_empty());
+                assert!(a.player.is_some() && a.decoder.is_none() && a.closing.is_none());
+                let bounds = a.player.as_ref().unwrap().test_bounds();
+                assert_eq!(
+                    bounds,
+                    [
+                        0,
+                        0,
+                        a.width,
+                        a.height - paint::scale(paint::WEB_BAR, a.dpi)
+                    ]
+                );
+            });
+            assert_eq!(query("fixture.hasAttribute('data-ft-player') && fixture.offsetWidth===innerWidth && fixture.offsetHeight===innerHeight && fixture.querySelector('video')===window.originalVideo && Number(localStorage.testVisits)===2"),"true");
+            let from = query("window.originalVideo.currentTime")
+                .parse::<f64>()
+                .unwrap();
+            let start = Instant::now();
+            wait(|| start.elapsed() > Duration::from_millis(450));
+            let to = query("window.originalVideo.currentTime")
+                .parse::<f64>()
+                .unwrap();
             assert!(
-                a.decoder.is_none()
-                    && a.player.is_none()
-                    && a.pending.is_none()
-                    && a.closing.is_none()
+                to > from,
+                "existing video must keep playing: {from} -> {to}"
             );
-            println!("HANDOFF unavailable=explicit_return_only");
-        });
+            APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Expand));
+            assert_eq!(frame(hwnd), [m.left, m.top, m.right, m.bottom]);
+            SendMessageW(hwnd, player::KEY, VK_ESCAPE as usize, 0);
+            assert!(inspect(|a| a.v.web_video && a.windowed.is_none()));
+            SendMessageW(hwnd, player::KEY, VK_ESCAPE as usize, 0);
+            assert!(inspect(|a| !a.v.lite && a.player.is_some()));
+            assert_eq!(query("!document.querySelector('[data-ft-player],[data-ft-window],[data-ft-parent]') && window.originalVideo.isConnected"),"true");
+            println!("FALLBACK {variant} original_video=ok same_profile=ok fullscreen=ok time={from}->{to}");
+        }
     }
     #[test]
     fn one_window_lifecycle() {
@@ -1502,13 +1561,25 @@ mod tests {
                 wait(|| {
                     inspect(|a| {
                         !a.v.lite
+                            || (a.v.web_video
+                                && !a.v.loading
+                                && start.elapsed() > Duration::from_secs(2))
                             || !a.v.problem.is_empty()
                             || a.v.frame.as_ref().is_some_and(|f| f.ms > 3000)
                             || start.elapsed() > Duration::from_secs(17)
                     })
                 });
+                if inspect(|a| a.v.web_video) {
+                    let shot = inspect(|a| a.player.as_ref().unwrap().test_frame());
+                    let mut done = false;
+                    wait(|| {
+                        done |= shot.try_recv().unwrap_or(false);
+                        done
+                    });
+                }
                 APP.with_borrow_mut(|a| {
                     let a = a.as_mut().unwrap();
+                    assert!(a.v.problem.is_empty());
                     println!(
                         "YT_HANDOFF selected={} web_alive={} position_ms={:?} error={}",
                         a.v.lite,
