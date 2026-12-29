@@ -11,7 +11,9 @@ impl App {
             self.v.runtime = None;
         }
     }
-    pub(super) fn reset_video(&mut self) {
+    pub(super) unsafe fn reset_video(&mut self) {
+        KillTimer(self.hwnd, 3);
+        self.deferred = None;
         self.decoder = None;
         self.current = None;
         self.capture = None;
@@ -131,6 +133,42 @@ impl App {
             }
         }
     }
+    // Keep YouTube in control during ads and initial loading. One timer
+    // retries only this user's request and never follows a different clip.
+    pub(super) unsafe fn retry_transfer(&mut self) {
+        KillTimer(self.hwnd, 3);
+        let Some((started, _)) = self.deferred else {
+            return;
+        };
+        if self.capture.is_some() {
+            return;
+        }
+        if started.elapsed().as_secs() >= 180 || !self.v.web_video || self.v.embed {
+            self.deferred = None;
+            return;
+        }
+        let Some(player) = self.player.as_ref() else {
+            self.deferred = None;
+            return;
+        };
+        let same = player
+            .source()
+            .and_then(|u| engine::clip(&u))
+            .zip(self.current.as_ref())
+            .is_some_and(|(a, b)| a.id == b.id);
+        if !same {
+            self.deferred = None;
+            return;
+        }
+        self.capture = player.capture();
+        if self.capture.is_some() {
+            self.trial = Some(std::time::Instant::now());
+            self.timers();
+        } else {
+            self.deferred = None;
+        }
+    }
+
     unsafe fn capture_current(&mut self) {
         let Some(data) = self.capture.as_ref().and_then(player::Capture::poll) else {
             return;
@@ -152,11 +190,33 @@ impl App {
             self.timers();
             return;
         }
+        let prior = self.deferred.take();
+        if matches!(data.as_str(), r#""ad""# | r#""loading""#) {
+            let (started, misses) = prior.unwrap_or_else(|| (std::time::Instant::now(), 0));
+            let misses = if data == r#""ad""# {
+                0
+            } else {
+                misses.saturating_add(1)
+            };
+            if misses <= 6
+                && started.elapsed().as_secs() < 180
+                && SetTimer(self.hwnd, 3, 1500, None) != 0
+            {
+                self.deferred = Some((started, misses));
+            }
+            if self.v.web_video {
+                self.timers();
+                return;
+            }
+        }
         let state = youtube::snapshot(c, &data, self.v.volume);
         match state {
             Ok(input)
                 if input.embed || !input.sources.is_empty() || !input.manifests.is_empty() =>
             {
+                self.v.web_video = false;
+                self.v.loading = true;
+                self.v.transition = true;
                 self.v.volume = input.volume;
                 self.v.paused = input.paused;
                 if input.volume > 0 {

@@ -49,8 +49,9 @@ pub fn manifest_url(url: &str) -> bool {
 fn candidates(data: &Value) -> Vec<Source> {
     let mut tracks = Vec::new();
     let mut audio = None;
+    let mut opus = None;
     for kind in ["formats", "adaptiveFormats"] {
-        for f in data[kind].as_array().into_iter().flatten().take(32) {
+        for f in data[kind].as_array().into_iter().flatten().take(128) {
             if ["drmFamilies", "drmTrackType", "signatureCipher", "cipher"]
                 .iter()
                 .any(|k| f.get(*k).is_some())
@@ -67,8 +68,16 @@ fn candidates(data: &Value) -> Vec<Source> {
                 }
                 continue;
             }
-            if !mime.starts_with("video/mp4")
-                || !["avc1", "vp09", "av01"].iter().any(|c| mime.contains(c))
+            if mime.starts_with("audio/webm") && mime.contains("opus") {
+                if opus.is_none() || f["audioTrack"]["audioIsDefault"] == true {
+                    opus = Some(url);
+                }
+                continue;
+            }
+            let webm = mime.starts_with("video/webm");
+            if !(webm && (mime.contains("vp9") || mime.contains("vp09") || mime.contains("av01"))
+                || mime.starts_with("video/mp4")
+                    && ["avc1", "vp09", "av01"].iter().any(|c| mime.contains(c)))
             {
                 continue;
             }
@@ -78,9 +87,15 @@ fn candidates(data: &Value) -> Vec<Source> {
             if f["fps"].as_u64().unwrap_or(30) > 30 {
                 continue;
             }
-            tracks.push((h, mime.contains("mp4a"), mime.contains("avc1"), url));
+            tracks.push((
+                h,
+                mime.contains("mp4a") || mime.contains("opus"),
+                mime.contains("avc1"),
+                url,
+            ));
         }
     }
+    let audio = audio.or(opus);
     tracks.retain(|(_, muxed, _, _)| *muxed || audio.is_some());
     tracks.sort_by_key(|(h, muxed, h264, _)| (h.abs_diff(360), !*muxed, !*h264));
     if tracks.first().is_some_and(|t| !t.1) {
@@ -192,6 +207,10 @@ pub fn public_formats(id: &str, out: &str) -> Option<(Vec<Source>, Vec<String>)>
         }
         let mime = if video == "none" && audio.starts_with("mp4a") {
             format!("audio/mp4; codecs={audio}")
+        } else if video == "none" && audio.starts_with("opus") && f["ext"] == "webm" {
+            format!("audio/webm; codecs={audio}")
+        } else if f["ext"] == "webm" && (audio == "none" || audio.starts_with("opus")) {
+            format!("video/webm; codecs={video},{audio}")
         } else if matches!(f["ext"].as_str(), Some("mp4"))
             && (audio == "none" || audio.starts_with("mp4a"))
         {
@@ -337,6 +356,38 @@ mod tests {
         assert!(!manifest_url(
             "https://manifest.googlevideo.com.evil.example/api/manifest/hls_playlist/test.m3u8"
         ));
+    }
+    #[test]
+    fn webm_pairs_with_aac_or_opus_and_prefers_combined_h264() {
+        let mut v = page();
+        let data = &mut v["streamingData"];
+        let track = &mut data["adaptiveFormats"][1];
+        track["mimeType"] = "video/webm; codecs=vp9".into();
+        track["height"] = 360.into();
+        let pair = candidates(data);
+        assert!(pair[0].audio.is_none());
+        assert_eq!(
+            pair[1].audio.as_deref(),
+            Some(format!("{PREFIX}audio").as_str())
+        );
+        data["adaptiveFormats"][2]["mimeType"] = "audio/webm; codecs=opus".into();
+        assert_eq!(candidates(data).len(), 2);
+        data["adaptiveFormats"][1]["drmTrackType"] = "protected".into();
+        assert_eq!(candidates(data).len(), 1);
+    }
+    #[test]
+    fn public_webm_formats_require_playable_audio() {
+        let id = c().id;
+        let mut items = json!([{"url":format!("{PREFIX}v"),"vcodec":"vp9","acodec":"none","height":360,"ext":"webm","protocol":"https"},
+        {"url":format!("{PREFIX}a"),"vcodec":"none","acodec":"opus","ext":"webm","protocol":"https"}]);
+        let resolve = |data: &Value| {
+            public_formats(&id, &format!("{id}\tpublic\tFalse\t0\t{data}"))
+                .unwrap()
+                .0
+        };
+        assert_eq!(resolve(&items)[0].audio, Some(format!("{PREFIX}a")));
+        items[1]["has_drm"] = true.into();
+        assert!(resolve(&items).is_empty());
     }
     #[test]
     fn permits_mp4_with_optional_windows_codecs() {

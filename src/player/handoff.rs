@@ -13,16 +13,19 @@ use windows_sys::Win32::{
 const SNAPSHOT: &str = r#"(() => {
     const p = document.querySelector('ytd-reel-video-renderer[is-active] #shorts-player') || document.getElementById('movie_player');
     const v = p?.querySelector('video.html5-main-video') || p?.querySelector('video');
-    if (!p || p.classList.contains('ad-showing') || v?.mediaKeys || v?.ended || (v && v.playbackRate !== 1)) return null;
+    if (!p) return 'loading';
+    if (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')) return 'ad';
+    if (v?.mediaKeys || v?.ended || (v && v.playbackRate !== 1)) return null;
     const current = p.getPlayerResponse?.();
     const initial = window.ytInitialPlayerResponse;
     const id = p.getVideoData?.()?.video_id || current?.videoDetails?.videoId || initial?.videoDetails?.videoId;
-    if (!id) return null;
+    if (!id) return 'loading';
     // YouTube can replace videos without navigating the document. Never
     // use data from the previous watch page, even as a secondary source.
     const candidates = [current, initial].filter(x => x?.videoDetails?.videoId === id);
     const d = candidates[0]?.videoDetails || {};
     const status = candidates.find(x=>x.playabilityStatus?.status)?.playabilityStatus?.status;
+    if (!status || (status === 'OK' && v && v.readyState === 0)) return 'loading';
     const streams = status === 'OK' && !d.isPrivate && !d.isLive
         ? candidates.filter(x => x.playabilityStatus?.status === 'OK' &&
             !x.videoDetails.isPrivate && !x.videoDetails.isLive).map(x => x.streamingData) : [];
@@ -31,11 +34,25 @@ const SNAPSHOT: &str = r#"(() => {
             !f.drmFamilies && !f.drmTrackType && !f.signatureCipher && !f.cipher &&
             typeof f.url === 'string' && f.url.length < 16384 &&
             /^https:\/\/[a-zA-Z0-9.-]+\.googlevideo\.com\/videoplayback\?/.test(f.url) &&
-            (f.mimeType?.startsWith('audio/mp4') || (f.mimeType?.startsWith('video/mp4') && f.height<=720 && (f.fps||30)<=30))
-        ).slice(0,24).map(({url, mimeType, height, fps, audioTrack}) =>
+            (f.mimeType?.startsWith('audio/mp4') || f.mimeType?.startsWith('audio/webm') ||
+             ((f.mimeType?.startsWith('video/mp4') || f.mimeType?.startsWith('video/webm')) && f.height<=720 && (f.fps||30)<=30))
+        ).map(({url, mimeType, height, fps, audioTrack}) =>
             ({url, mimeType, height, fps, audioTrack:{audioIsDefault:!!audioTrack?.audioIsDefault}}));
     }
-    const collect = name => streams.flatMap(set => formats(set?.[name])).slice(0,24);
+    function collect(name) {
+        const seen = new Set(), audio = [], video = [];
+        for (const set of streams) {
+            for (const f of formats(set?.[name])) {
+                if (seen.has(f.url)) continue;
+                seen.add(f.url);
+                (f.mimeType.startsWith('audio/') ? audio : video).push(f);
+            }
+        }
+        // Keep room for sound even when the video has many representations.
+        audio.sort((a,b) => Number(b.audioTrack.audioIsDefault)-Number(a.audioTrack.audioIsDefault));
+        video.sort((a,b) => Math.abs(a.height-360) - Math.abs(b.height-360));
+        return [...video.slice(0,16), ...audio.slice(0,8)];
+    }
     const time = p.getCurrentTime?.() ?? v?.currentTime;
     const direct = v?.currentSrc;
     const formatsNow = collect('formats');

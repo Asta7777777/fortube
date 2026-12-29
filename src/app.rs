@@ -126,6 +126,7 @@ struct App {
     capture: Option<player::Capture>,
     closing: Option<player::Closing>,
     current: Option<engine::Clip>,
+    deferred: Option<(std::time::Instant, u8)>,
     trial: Option<std::time::Instant>,
     begin: Option<Command>,
     staged: Option<crate::youtube::Playback>,
@@ -185,6 +186,7 @@ impl App {
             capture: None,
             closing: None,
             current: None,
+            deferred: None,
             trial: None,
             begin: None,
             staged: None,
@@ -978,6 +980,7 @@ impl App {
                 self.return_to_site();
             }
             WM_TIMER if wp == 2 => self.poll(),
+            WM_TIMER if wp == 3 => self.retry_transfer(),
             WM_CLOSE => self.hide(),
             TRAY => match lp as u32 {
                 WM_LBUTTONUP => self.show(false),
@@ -1326,8 +1329,25 @@ mod tests {
         let original = frame(hwnd);
         let handles = inspect(|a| a.player.as_ref().unwrap().process_handles());
         assert!(!handles.is_empty());
+        let eco = std::env::var_os("FORTUBE_ECO_TEST").is_some();
+        let change = |js: &str| {
+            let rx = inspect(|a| a.player.as_ref().unwrap().test_query(js));
+            let mut done = false;
+            wait(|| {
+                done |= rx.try_recv().is_ok();
+                done
+            });
+        };
+        if eco {
+            change("fixture.classList.add('ad-showing')");
+        }
         let mark = Instant::now();
         APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Mode));
+        if eco {
+            wait(|| inspect(|a| a.deferred.is_some() && a.v.web_video));
+            assert!(inspect(|a| a.player.is_some() && a.decoder.is_none()));
+            change("fixture.classList.remove('ad-showing')");
+        }
         wait(|| {
             inspect(|a| {
                 assert!(a.v.problem.is_empty(), "{}", a.v.problem);
@@ -1357,7 +1377,10 @@ mod tests {
             assert_eq!(a.hwnd, hwnd);
             assert_eq!(IsWindowVisible(a.edit), 0);
             let f = a.v.frame.as_ref().unwrap();
-            let eco = std::env::var_os("FORTUBE_ECO_TEST").is_some();
+            assert!(a.deferred.is_none());
+            if eco {
+                println!("RETRY transient=resolved same_video=ok");
+            }
             assert_eq!((f.w, f.h), if eco { (640, 360) } else { (1280, 720) });
             println!(
                 "HANDOFF frame={}x{} web_running={}",
@@ -1396,6 +1419,8 @@ mod tests {
         assert!(inspect(|a| a.v.tasks
             && a.decoder.is_some()
             && a.player.is_none()));
+        assert_eq!(inspect(|a| a.decoder.as_ref().unwrap().spare_bytes()), 0);
+        println!("HIDDEN spare_bytes=0");
         SendMessageW(hwnd, OPEN, 0, 0);
         APP.with_borrow_mut(|a| a.as_mut().unwrap().seek(8000));
         wait(|| inspect(|a| a.v.frame.as_ref().is_some_and(|f| f.ms >= 8000)));
@@ -1435,6 +1460,17 @@ mod tests {
             });
             value.unwrap()
         };
+        query("fixture.classList.add('ad-showing')");
+        APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Mode));
+        wait(|| inspect(|a| a.deferred.is_some() && a.v.web_video));
+        SendMessageW(hwnd, player::KEY, VK_ESCAPE as usize, 0);
+        query("fixture.classList.remove('ad-showing')");
+        SendMessageW(hwnd, WM_TIMER, 3, 0);
+        assert!(inspect(|a| a.deferred.is_none()
+            && a.player.is_some()
+            && !a.v.lite
+            && a.capture.is_none()));
+        println!("RETRY cancelled=ok");
         for variant in ["restricted", "missing", "unsupported"] {
             let previous = inspect(|a| a.player.as_ref().unwrap().process_handles());
             query(&format!("window.variant='{variant}'"));

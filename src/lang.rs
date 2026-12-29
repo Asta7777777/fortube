@@ -83,7 +83,7 @@ strings! {
     EpicWarning => ("Closing Epic may interrupt a download or game launch.", "Закрытие Epic может прервать загрузку или запуск игры."),
     PlayerStopped => ("The player stopped. Open the video again.", "Плеер остановился. Открой видео ещё раз."),
     Denied => ("This video requires the full YouTube site.", "Для этого видео нужен обычный YouTube."),
-    NoStream => ("YouTube did not provide a compatible MP4 stream.", "YouTube не предоставил совместимый MP4-поток."),
+    NoStream => ("YouTube did not provide a compatible stream.", "YouTube не предоставил совместимый поток."),
     VideoChanged => ("The video changed. Open it again on YouTube.", "Ролик сменился. Открой его в YouTube ещё раз."),
     ResponseLimit => ("The YouTube response was too large.", "Слишком большой ответ YouTube."),
     BadMedia => ("This stream could not be opened.", "Не удалось открыть поток."),

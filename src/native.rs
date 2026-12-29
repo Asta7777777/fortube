@@ -85,10 +85,24 @@ impl Player {
     pub fn take(&self) -> Option<Frame> {
         self.slot.lock().ok()?.take()
     }
+    #[cfg(test)]
+    pub fn spare_bytes(&self) -> usize {
+        self.spare.lock().unwrap().capacity()
+    }
     pub fn visible(&self, on: bool) {
         self.visible.store(on, Ordering::Relaxed);
+        // Keep only the displayed frame for instant restore. Release the
+        // reusable full-size buffer while minimized or reviewing processes.
+        if !on {
+            if let Ok(mut spare) = self.spare.lock() {
+                *spare = Vec::new();
+            }
+        }
     }
     pub fn recycle(&self, old: Frame) {
+        if !self.visible.load(Ordering::Relaxed) {
+            return;
+        }
         if let Ok(mut spare) = self.spare.lock() {
             *spare = old.pixels;
         }

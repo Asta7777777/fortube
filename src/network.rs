@@ -327,6 +327,9 @@ pub fn reader(
     attrs: &IMFAttributes,
 ) -> Result<IMFSourceReader> {
     let cache = Cache::open(url, cancel).ok_or(STG_E_READFAULT)?;
+    // WebM starts with an EBML header. Keep the signed URL untouched and
+    // use the first range we already own for Windows format selection.
+    let webm = cache.data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
     let len = cache.len;
     let stream: IStream = MediaStream {
         cache: Arc::new(Mutex::new(cache)),
@@ -339,7 +342,13 @@ pub fn reader(
         if let Ok(meta) = bytes.cast::<IMFAttributes>() {
             let _ = meta.SetString(
                 &MF_BYTESTREAM_CONTENT_TYPE,
-                if audio {
+                if webm {
+                    if audio {
+                        w!("audio/webm")
+                    } else {
+                        w!("video/webm")
+                    }
+                } else if audio {
                     w!("audio/mp4")
                 } else {
                     w!("video/mp4")
@@ -347,7 +356,13 @@ pub fn reader(
             );
             let _ = meta.SetString(
                 &MF_BYTESTREAM_ORIGIN_NAME,
-                if audio {
+                if webm {
+                    if audio {
+                        w!("audio.webm")
+                    } else {
+                        w!("video.webm")
+                    }
+                } else if audio {
                     w!("audio.m4a")
                 } else {
                     w!("video.mp4")
