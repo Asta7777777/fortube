@@ -17,6 +17,7 @@ impl App {
         self.capture = None;
         self.staged = None;
         self.v.lite = false;
+        self.v.loading = false;
         self.v.transition = false;
         self.v.frame = None;
         self.v.title.clear();

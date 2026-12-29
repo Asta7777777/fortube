@@ -90,7 +90,7 @@ fixture.getVideoData = () => ({video_id: 'ForTube_000'});
 fixture.getCurrentTime = () => 2.3;
 fixture.getPlayerResponse = () => ({
     videoDetails:{videoId:'ForTube_000',title:'ForTube   /   720p'},
-    playabilityStatus:{status:'OK'},
+    playabilityStatus:{status:Number(localStorage.getItem('testVisits'))===1?'OK':'LOGIN_REQUIRED'},
     streamingData:{formats:[{url:'https://fixture.googlevideo.com/videoplayback?fixture=clock',height:720,
         mimeType:'video/mp4; codecs="avc1, mp4a"'}]}
 });

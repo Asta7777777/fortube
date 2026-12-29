@@ -180,8 +180,22 @@ unsafe fn mem(h: HANDLE) -> u64 {
         0
     }
 }
+/// Use the full resident working set for our own meter, including shared pages.
+/// This matches Process.WorkingSet64 in the release benchmark on every OS.
 pub fn my_ram() -> u64 {
-    unsafe { mem(GetCurrentProcess()) }
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = zeroed();
+        if K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ) != 0
+        {
+            counters.WorkingSetSize as u64
+        } else {
+            0
+        }
+    }
 }
 pub fn process_ram(pid: u32) -> u64 {
     unsafe {

@@ -1371,6 +1371,20 @@ mod tests {
         });
         assert_eq!(visits.get(), 2);
         println!("HANDOFF playback=ok fullscreen=ok resume=ok profile_after_browser_restart=ok");
+        // On a denied second visit the browser must stay closed until the
+        // user chooses the full site. No public retry for a restricted video.
+        APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Mode));
+        wait(|| inspect(|a| !a.v.loading));
+        inspect(|a| {
+            assert!(a.v.lite && !a.v.problem.is_empty());
+            assert!(
+                a.decoder.is_none()
+                    && a.player.is_none()
+                    && a.pending.is_none()
+                    && a.closing.is_none()
+            );
+            println!("HANDOFF unavailable=explicit_return_only");
+        });
     }
     #[test]
     fn one_window_lifecycle() {
@@ -1425,7 +1439,6 @@ mod tests {
                 check_handoff(hwnd);
                 APP.with_borrow_mut(|a| {
                     let a = a.as_mut().unwrap();
-                    a.fullscreen(true);
                     a.action(Action::Unload);
                     assert!(a.windowed.is_none());
                     assert!(!a.v.active && a.player.is_none() && a.pending.is_none());
@@ -1438,20 +1451,10 @@ mod tests {
                 let closed = Instant::now();
                 wait(|| closed.elapsed() > Duration::from_secs(5));
                 println!("AFTER_UNLOAD bytes={}", monitor::my_ram());
-                let dest = engine::resolve(&link, true).expect("Invalid test URL");
-                assert!(dest.starts_with("https://www.youtube.com/embed/"));
+                let dest = engine::resolve(&link, false).expect("Invalid test URL");
+                let wanted = engine::clip(&dest).unwrap();
                 APP.with_borrow_mut(|a| a.as_mut().unwrap().navigate(dest.clone()));
                 wait(|| APP.with_borrow(|a| !a.as_ref().unwrap().v.loading));
-                wait(|| {
-                    APP.with_borrow(|a| {
-                        a.as_ref()
-                            .unwrap()
-                            .v
-                            .engine
-                            .current
-                            .starts_with("https://www.youtube.com/embed/")
-                    })
-                });
                 let start = Instant::now();
                 wait(|| start.elapsed() > Duration::from_secs(9));
                 let frame =
@@ -1469,14 +1472,39 @@ mod tests {
                     let a = a.as_mut().unwrap();
                     let p = a.player.as_ref().unwrap();
                     println!(
-                        "EMBED_VIEW native={} player={:?} has_audio={} has_title={}",
+                        "YT_WATCH native={} player={:?} has_audio={} has_title={}",
                         monitor::my_ram(),
                         p.ram(),
                         p.audio(),
                         p.title().is_some()
                     );
+                    if p.source()
+                        .and_then(|u| engine::clip(&u))
+                        .is_some_and(|c| c.id == wanted.id)
+                    {
+                        a.action(Action::Mode);
+                    }
+                });
+                let start = Instant::now();
+                wait(|| {
+                    inspect(|a| {
+                        !a.v.lite
+                            || !a.v.problem.is_empty()
+                            || a.v.frame.as_ref().is_some_and(|f| f.ms > 3000)
+                            || start.elapsed() > Duration::from_secs(17)
+                    })
+                });
+                APP.with_borrow_mut(|a| {
+                    let a = a.as_mut().unwrap();
+                    println!(
+                        "YT_HANDOFF selected={} web_alive={} position_ms={:?} error={}",
+                        a.v.lite,
+                        a.player.is_some(),
+                        a.v.frame.as_ref().map(|f| f.ms),
+                        a.v.problem
+                    );
                     a.action(Action::Unload);
-                    assert!(a.player.is_none() && !a.v.active);
+                    assert!(a.player.is_none() && a.decoder.is_none() && !a.v.active);
                 });
             }
             SendMessageW(hwnd, WM_CLOSE, 0, 0);

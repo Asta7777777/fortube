@@ -14,13 +14,18 @@ const SNAPSHOT: &str = r#"(() => {
     const p = document.getElementById('movie_player');
     const v = document.querySelector('video.html5-main-video') || p?.querySelector('video');
     if (!p || p.classList.contains('ad-showing')) return null;
-    const r = p.getPlayerResponse?.() || window.ytInitialPlayerResponse || {};
-    const d = r.videoDetails || {};
-    const id = p.getVideoData?.()?.video_id || d.videoId;
+    const current = p.getPlayerResponse?.();
+    const initial = window.ytInitialPlayerResponse;
+    const id = p.getVideoData?.()?.video_id || current?.videoDetails?.videoId || initial?.videoDetails?.videoId;
     if (!id) return null;
-    const same = d.videoId === id;
-    const status = same ? r.playabilityStatus?.status : null;
-    const streams = same && status === 'OK' && !d.isPrivate && !d.isLive ? r.streamingData : null;
+    // YouTube can replace videos without navigating the document. Never
+    // use data from the previous watch page, even as a secondary source.
+    const candidates = [current, initial].filter(x => x?.videoDetails?.videoId === id);
+    const d = candidates[0]?.videoDetails || {};
+    const status = candidates[0]?.playabilityStatus?.status;
+    const streams = status === 'OK' && !d.isPrivate && !d.isLive
+        ? candidates.filter(x => x.playabilityStatus?.status === 'OK' &&
+            !x.videoDetails.isPrivate && !x.videoDetails.isLive).map(x => x.streamingData) : [];
     function formats(entries) {
         return (Array.isArray(entries) ? entries : []).filter(f =>
             !f.drmFamilies && !f.drmTrackType && !f.signatureCipher && !f.cipher &&
@@ -29,6 +34,7 @@ const SNAPSHOT: &str = r#"(() => {
             (f.mimeType?.startsWith('audio/mp4') || f.mimeType?.startsWith('video/mp4'))
         ).slice(0,12).map(({url, mimeType, height, fps}) => ({url, mimeType, height, fps}));
     }
+    const collect = name => streams.flatMap(set => formats(set?.[name])).slice(0,12);
     const time = p.getCurrentTime?.() ?? v?.currentTime;
     return {
         videoDetails:{videoId:id, title:String(d.title||'YouTube').slice(0,160),
@@ -37,7 +43,7 @@ const SNAPSHOT: &str = r#"(() => {
         time:Number.isFinite(time) ? time : null,
         paused:!!(v?.paused && v?.readyState > 1 && !v?.ended),
         volume: v ? (v.muted ? 0 : Math.round(v.volume*100)) : null,
-        streamingData:{formats:formats(streams?.formats),adaptiveFormats:formats(streams?.adaptiveFormats)}
+        streamingData:{formats:collect('formats'),adaptiveFormats:collect('adaptiveFormats')}
     };
 })()"#;
 
