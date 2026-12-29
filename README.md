@@ -62,9 +62,16 @@ The site and the native decoder have separate lifetimes. ForTube listens for the
 
 ### Windows checks
 
-[The 3.0 Windows run](https://github.com/Asta7777777/fortube/actions/runs/52510067555) closed all **seven** observed WebView2 processes before the first native frame. The test player averaged **57.6 MiB** of working memory over three seconds of a local 720p test pattern. The test also sought to eight seconds and verified a local storage marker after restarting the browser. The full site can use hundreds of megabytes.
+[ForTube 3.1 on Windows x64](https://github.com/Asta7777777/fortube/actions/runs/52511604049) played the same [720p test clip](tests/clock.mp4) from disk and over HTTPS. In each run, the test checked that every observed WebView2 process exited before native playback began. It also toggled fullscreen, sought to eight seconds and confirmed that a local storage marker survived a browser restart.
 
-YouTube requested sign-in on the hosted runner. These checks do not verify a Google account or establish a memory limit for live YouTube playback.
+| Clip source | WebView2 processes closed | Time to playback | Mean working set | Peak working set |
+| --- | ---: | ---: | ---: | ---: |
+| Local file, English UI | 6 | 2.27 s | 57.8 MiB | 59.1 MiB |
+| HTTPS stream, Russian UI | 6 | 1.74 s | 64.8 MiB | 66.1 MiB |
+
+The test selected **Video only** at 2 seconds and timed the switch until a native frame reached 2.2 seconds. Memory samples cover the next three seconds of the ForTube test process on a runner without an audio output device. The full site can use hundreds of megabytes.
+
+The separate live YouTube check reached a sign-in prompt on the hosted runner. ForTube closed its browser and offered to return to the site. We could not verify signed-in playback or measure memory use for an actual YouTube stream.
 
 ### Compatible videos
 
