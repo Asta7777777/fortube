@@ -55,13 +55,36 @@ fn canonical(url: &str) -> String {
 fn frame_page(url: &str) -> Option<String> {
     // Build the markup exclusively from a validated ID and bounded integer.
     let safe = engine::clip(&canonical(url))?;
-    let embed = safe.url(true).replace('&', "&amp;");
+    let mut embed = safe.url(true).replace('&', "&amp;");
+    if url.contains("autoplay=0") {
+        embed = embed.replace("autoplay=1", "autoplay=0");
+    }
+    let volume = url
+        .split('&')
+        .find_map(|s| s.strip_prefix("volume="))
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|v| *v <= 100)
+        .unwrap_or(80);
     Some(format!(
         r#"<!doctype html><html><head><meta charset="utf-8">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <style>html,body,iframe{{margin:0;width:100%;height:100%;border:0;display:block;background:#101014;overflow:hidden}}</style></head>
-<body><iframe title="YouTube" src="{embed}&amp;origin={ORIGIN}" referrerpolicy="strict-origin-when-cross-origin"
-allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" allowfullscreen></iframe></body></html>"#
+<body><iframe id="clip" title="YouTube" src="{embed}&amp;origin={ORIGIN}&amp;enablejsapi=1" referrerpolicy="strict-origin-when-cross-origin"
+allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" allowfullscreen></iframe>
+<script>
+function onYouTubeIframeAPIReady(){{
+    new YT.Player('clip',{{events:{{onReady:function(e){{
+        const p=e.target;
+        p.setVolume({volume});
+        if({volume}===0)p.mute();
+        let last=-1;
+        setInterval(()=>{{
+            const sec=Math.floor(p.getCurrentTime());
+            if(sec!==last&&sec>=0&&sec<86400){{last=sec;document.title='ForTubePosition='+sec;}}
+        }},1000);
+    }}}}}});
+}}
+</script><script src="https://www.youtube.com/iframe_api"></script></body></html>"#
     ))
 }
 #[cfg(test)]
@@ -130,11 +153,14 @@ unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> 
             args.Request()?.Uri(&mut uri)?;
             let url = take_pwstr(uri);
             let page = frame_page(&url).unwrap_or_default();
-            let headers = w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n");
+            let headers = w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://www.youtube.com https://s.ytimg.com; frame-ancestors 'none'\r\n");
             #[cfg(test)]
             let (page, headers) = if url == TEST_URL {
                 println!("FULLSCREEN serving local iframe");
                 (TEST_DOCUMENT.to_owned(), w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"))
+            } else if url.starts_with(&format!("{TEST_URL}?")) {
+                let body=r#"<!DOCTYPE html><body style="margin:0"><iframe allowfullscreen style="border:0;width:100vw;height:100vh" srcdoc="&lt;video muted&gt;&lt;/video&gt;"></iframe><script>document.title='ForTube light fixture'</script>"#;
+                (body.into(),w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"))
             } else {
                 (page, headers)
             };
@@ -499,7 +525,6 @@ impl Player {
         self.test_query("Number(localStorage.getItem('testVisits'))")
     }
     pub fn test_query(&self, script: &str) -> Receiver<String> {
-        assert_eq!(self.title().as_deref(), Some("ForTube fixture"));
         let (tx, rx) = mpsc::channel();
         unsafe {
             self.web

@@ -37,14 +37,24 @@ const SNAPSHOT: &str = r#"(() => {
     }
     const collect = name => streams.flatMap(set => formats(set?.[name])).slice(0,24);
     const time = p.getCurrentTime?.() ?? v?.currentTime;
+    const direct = v?.currentSrc;
+    const formatsNow = collect('formats');
+    if (streams.length && typeof direct==='string' && direct.length<16384 &&
+        /^https:\/\/[a-zA-Z0-9.-]+\.googlevideo\.com\/videoplayback\?/.test(direct) &&
+        v.videoHeight>0 && v.videoHeight<=720 && !formatsNow.some(f=>f.url===direct)) {
+        const u=new URL(direct);
+        if(u.searchParams.get('mime')==='video/mp4' && !u.searchParams.has('range')) {
+            formatsNow.unshift({url:direct,mimeType:'video/mp4; codecs="avc1, mp4a"',height:v.videoHeight});
+        }
+    }
     return {
         videoDetails:{videoId:id, title:String(d.title||'YouTube').slice(0,160),
             isPrivate:!!d.isPrivate, isLive:!!d.isLive},
-        playabilityStatus:{status},
+        playabilityStatus:{status,playableInEmbed:candidates[0]?.playabilityStatus?.playableInEmbed},
         time:Number.isFinite(time) ? time : null,
         paused:!!(v?.paused && v?.readyState > 1 && !v?.ended),
         volume: v ? (v.muted ? 0 : Math.round(v.volume*100)) : null,
-        streamingData:{formats:collect('formats'),adaptiveFormats:collect('adaptiveFormats')}
+        streamingData:{formats:formatsNow,adaptiveFormats:collect('adaptiveFormats')}
     };
 })()"#;
 

@@ -17,13 +17,14 @@ impl App {
         self.capture = None;
         self.trial = None;
         self.begin = None;
-        self.recover = None;
+        self.staged = None;
         if self.v.web_video {
             if let Some(p) = &self.player {
                 p.compact(false);
             }
         }
         self.v.web_video = false;
+        self.v.embed = false;
         self.v.lite = false;
         self.v.loading = false;
         self.v.transition = false;
@@ -51,76 +52,43 @@ impl App {
             self.redraw();
             return;
         };
-        self.start_compact(c, true);
-    }
-    unsafe fn start_compact(&mut self, c: engine::Clip, try_native: bool) {
-        let Some(p) = &self.player else { return };
-        p.compact(true);
-        self.capture = if try_native { p.capture() } else { None };
+        let Some(capture) = p.capture() else { return };
+        self.capture = Some(capture);
         self.current = Some(c);
-        self.v.hint = false;
         self.v.lite = true;
-        self.v.web_video = true;
-        self.trial = self.capture.as_ref().map(|_| std::time::Instant::now());
-        self.v.loading = self.trial.is_some();
+        self.v.loading = true;
+        self.v.transition = true;
         self.v.problem.clear();
+        self.v.hint = false;
         self.next.clear();
+        self.trial = Some(std::time::Instant::now());
         self.layout();
         self.timers();
-        if !self.v.tasks {
-            self.player.as_ref().unwrap().focus();
-        }
     }
+
     pub(super) unsafe fn site_changed(&mut self) {
-        let Some(url) = self.player.as_ref().and_then(Player::source) else {
-            return;
-        };
-        if url == "about:blank" {
+        if !self.v.embed {
             return;
         }
-        let clip = engine::clip(&url);
-        if let Some(want) = self.recover.take() {
-            if clip.as_ref().is_some_and(|c| c.id == want.id) {
-                self.start_compact(want, false);
-                return;
+        if let Some(url) = self.player.as_ref().and_then(Player::source) {
+            if url != "about:blank" && !url.starts_with("https://www.youtube.com/embed/") {
+                // An explicit Watch on YouTube action leaves the light player.
+                self.fullscreen(false);
+                self.reset_video();
+                self.layout();
+                self.timers();
             }
         }
-        if !self.v.web_video {
-            return;
-        }
-        if let Some(c) = clip {
-            if self.current.as_ref().is_none_or(|old| old.id != c.id) {
-                self.keep_site();
-                self.current = Some(c);
-            }
-            if let Some(p) = &self.player {
-                p.compact(true);
-            }
-        } else {
-            self.return_to_site();
-        }
-    }
-    unsafe fn keep_site(&mut self) {
-        self.capture = None;
-        self.trial = None;
-        self.decoder = None;
-        self.begin = None;
-        self.v.loading = false;
-        self.v.transition = false;
-        self.v.problem.clear();
-        self.timers();
-        self.redraw();
     }
     pub(super) unsafe fn return_to_site(&mut self) {
-        if self.v.web_video {
+        if self.player.is_some() && !self.v.embed {
             self.fullscreen(false);
             self.reset_video();
             self.layout();
             self.timers();
-            if let Some(p) = &self.player {
-                p.focus();
-            }
-        } else if let Some(c) = self.resume_clip() {
+            return;
+        }
+        if let Some(c) = self.resume_clip() {
             self.navigate(c.url(false));
         }
     }
@@ -135,25 +103,41 @@ impl App {
         }
         Some(c)
     }
-    // A later stream failure may occur after the old renderer has exited.
-    // Reopen the watch page at the last displayed position, without retrying.
+    // Never reload the watch page implicitly. Use the small, standalone
+    // YouTube frame in a new browser after the previous instance has exited.
     unsafe fn recover_playback(&mut self) {
-        if self.v.web_video {
-            self.keep_site();
-            return;
+        let Some(c) = self.resume_clip() else { return };
+        let paused = self.v.paused && !self.v.ended;
+        let mut url = c.url(true);
+        if paused {
+            url = url.replace("autoplay=1", "autoplay=0");
         }
-        if let Some(c) = self.resume_clip() {
-            self.navigate(c.url(false));
-            self.recover = Some(c);
+        url.push_str(&format!("&volume={}", self.v.volume));
+        self.navigate(url);
+        self.current = Some(c);
+        self.v.paused = paused;
+    }
+    pub(super) unsafe fn frame_started(&mut self) {
+        self.v.lite = true;
+        self.v.embed = true;
+        self.v.web_video = true;
+        self.v.transition = false;
+        self.v.loading = false;
+        self.v.runtime = self.player.as_ref().and_then(Player::ram);
+        self.layout();
+        if !self.v.tasks {
+            if let Some(p) = &self.player {
+                p.focus();
+            }
         }
     }
-    unsafe fn probe(&mut self) {
+    unsafe fn capture_current(&mut self) {
         let Some(data) = self.capture.as_ref().and_then(player::Capture::poll) else {
             return;
         };
         self.capture = None;
+        self.trial = None;
         let Some(c) = self.current.clone() else {
-            self.keep_site();
             return;
         };
         if self
@@ -163,35 +147,36 @@ impl App {
             .and_then(|u| engine::clip(&u))
             .is_none_or(|x| x.id != c.id)
         {
-            self.keep_site();
+            self.reset_video();
+            self.layout();
+            self.timers();
             return;
         }
-        let Ok(input) = youtube::transfer(c, &data, self.v.volume) else {
-            self.keep_site();
-            return;
-        };
-        if self.decoder.is_none() {
-            let decoder = native::start(self.hwnd, input);
-            decoder.visible(!self.v.tasks && IsIconic(self.hwnd) == 0);
-            self.decoder = Some(decoder);
-            return;
+        let state = youtube::snapshot(c, &data, self.v.volume);
+        match state {
+            Ok(input) => {
+                self.v.volume = input.volume;
+                self.v.paused = input.paused;
+                if input.volume > 0 {
+                    self.unmute = input.volume;
+                }
+                self.current = Some(input.clip.clone());
+                self.staged = Some(input);
+            }
+            // Never interrupt an ad, a restricted player or a changed video.
+            // These have no transferable stream. Keep controls accessible.
+            Err(_) => {
+                self.v.web_video = true;
+                self.v.loading = false;
+                self.v.transition = false;
+                if let Some(p) = &self.player {
+                    p.compact(true);
+                }
+                self.layout();
+                self.timers();
+                return;
+            }
         }
-        // This is the second read, after decoding a frame and PCM. A seek,
-        // pause or volume change made while checking should survive the switch.
-        self.current = Some(input.clip);
-        self.v.volume = input.volume;
-        self.v.paused = input.paused;
-        if input.volume > 0 {
-            self.unmute = input.volume;
-        }
-        self.begin = Some(Command::Begin {
-            position: input.position,
-            volume: input.volume,
-            paused: input.paused,
-        });
-        self.v.web_video = false;
-        self.v.transition = true;
-        self.trial = None;
         self.retire_web();
         if !self.v.tasks {
             SetFocus(self.hwnd);
@@ -200,14 +185,8 @@ impl App {
         self.timers();
     }
     pub(super) unsafe fn poll_transfer(&mut self) {
-        if let Some(t) = self.trial {
-            if t.elapsed() > std::time::Duration::from_secs(6) {
-                self.recover_playback();
-                return;
-            }
-            if self.v.web_video {
-                self.probe();
-            }
+        if self.capture.is_some() {
+            self.capture_current();
         }
         if let Some(closing) = &mut self.closing {
             let done = closing.done();
@@ -216,13 +195,20 @@ impl App {
             }
             self.closing = None;
             self.v.transition = false;
-            if let Some(begin) = self.begin.take() {
+            if let Some(input) = self.staged.take() {
                 if !done {
                     self.recover_playback();
                     return;
                 }
+                self.begin = Some(Command::Begin {
+                    position: input.position,
+                    volume: input.volume,
+                    paused: input.paused,
+                });
                 self.trial = Some(std::time::Instant::now());
-                self.send(begin);
+                let decoder = native::start(self.hwnd, input);
+                decoder.visible(!self.v.tasks && IsIconic(self.hwnd) == 0);
+                self.decoder = Some(decoder);
             }
             self.timers();
             if !self.next.is_empty() && self.v.active && !self.v.lite {
@@ -230,6 +216,13 @@ impl App {
                 self.navigate(url);
             }
             self.redraw();
+        }
+        if self.decoder.is_some()
+            && self
+                .trial
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(16))
+        {
+            self.recover_playback();
         }
     }
     pub(super) fn send(&self, c: Command) {
@@ -253,10 +246,8 @@ impl App {
                     duration,
                     sound,
                 } => {
-                    self.capture = self.player.as_ref().and_then(Player::capture);
-                    if self.capture.is_none() {
-                        self.recover_playback();
-                        return;
+                    if let Some(begin) = self.begin.take() {
+                        self.send(begin);
                     }
                     self.v.title = title;
                     self.v.duration = duration;

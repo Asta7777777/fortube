@@ -193,12 +193,26 @@ impl Drop for Media {
         }
     }
 }
-unsafe fn reader(url: &HSTRING) -> windows_core::Result<IMFSourceReader> {
+unsafe fn reader(
+    path: &str,
+    worker: &Worker,
+    audio: bool,
+) -> windows_core::Result<IMFSourceReader> {
     let mut at = None;
     MFCreateAttributes(&mut at, 3)?;
     let attrs = at.unwrap();
     attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
-    let r = MFCreateSourceReaderFromURL(url, &attrs)?;
+    let r = if path.starts_with("https://") {
+        crate::network::reader(path, worker.cancel.clone(), audio, &attrs).or_else(|e| {
+            if worker.stopped() {
+                Err(e)
+            } else {
+                MFCreateSourceReaderFromURL(&HSTRING::from(path), &attrs)
+            }
+        })?
+    } else {
+        MFCreateSourceReaderFromURL(&HSTRING::from(path), &attrs)?
+    };
     r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
     Ok(r)
 }
@@ -340,14 +354,14 @@ fn try_source(worker: &Worker, source: Source, from: u64, title: &str, volume: u
     };
     #[cfg(not(test))]
     let path = source.video;
-    let url = HSTRING::from(path);
+
     let extra = source.audio;
     if worker.stopped() {
         return Ok(());
     }
     let _media = Media::init()?;
     unsafe {
-        let video = reader(&url).map_err(|_| BAD_MEDIA)?;
+        let video = reader(&path, worker, false).map_err(|_| BAD_MEDIA)?;
         let native = video.GetNativeMediaType(VIDEO, 0).map_err(|_| BAD_MEDIA)?;
         if let Ok(wh) = native.GetUINT64(&MF_MT_FRAME_SIZE) {
             if (wh >> 32) * (wh & 0xffff_ffff) > 1920 * 1080 {
@@ -365,7 +379,7 @@ fn try_source(worker: &Worker, source: Source, from: u64, title: &str, volume: u
             .max(0) as u64
             / 10000;
         let separate = extra
-            .map(|u| reader(&HSTRING::from(u)))
+            .map(|u| reader(&u, worker, true))
             .transpose()
             .map_err(|_| BAD_MEDIA)?;
         let audio = separate.as_ref().unwrap_or(&video);

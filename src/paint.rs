@@ -60,6 +60,7 @@ pub struct View {
     pub tasks: bool,
     pub lite: bool,
     pub web_video: bool,
+    pub embed: bool,
     pub hint: bool,
     pub transition: bool,
     pub title: String,

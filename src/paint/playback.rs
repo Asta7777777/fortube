@@ -19,7 +19,15 @@ impl Canvas<'_> {
         let status = if v.loading {
             T::CheckingStream.get().to_owned()
         } else if let Some(web) = v.runtime {
-            format!("WebView2    /    {}", ram(web.saturating_add(v.native)))
+            format!(
+                "{}   /   {}",
+                if v.embed {
+                    T::LiteWeb.get()
+                } else {
+                    "WebView2"
+                },
+                ram(web.saturating_add(v.native))
+            )
         } else {
             "WebView2".into()
         };

@@ -143,6 +143,7 @@ strings! {
     Fullscreen => ("Fullscreen", "На весь экран"),
     ModeTitle => ("ForTube     /     Video only", "ForTube     /     Только видео"),
     Closing => ("Closing WebView2…", "Закрываю WebView2…"),
+    LiteWeb => ("WebView2 Lite", "WebView2 Лайт"),
     CheckingStream => ("Checking stream…", "Проверяю поток…"),
     Opening => ("Opening video…", "Открываю видео…"),
 }

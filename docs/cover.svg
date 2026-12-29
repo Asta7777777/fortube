@@ -7,7 +7,7 @@
   <path d="M962 104 1079 170 962 236Z" fill="#141521"/>
   <path d="M1190 0H1320V20H1180ZM1226 316H1320V340H1215Z" fill="#9487ff"/>
   <g font-family="Segoe UI,Arial,Liberation Sans,sans-serif">
-    <text x="66" y="61" fill="#aeafbd" font-size="18" font-weight="600" letter-spacing="3.1">WINDOWS   /   x64     +     RUST  •  v3.2</text>
+    <text x="66" y="61" fill="#aeafbd" font-size="18" font-weight="600" letter-spacing="3.1">WINDOWS   /   x64     +     RUST  •  v3.3</text>
     <g transform="translate(49 61) scale(2.85)">
       <path fill="#dffe54" d="M7 51 18 13H57L53 24H29L28 28H45L42 38H25L21 51Z"/>
       <path fill="#fff" d="M38 40V55L52 47.5Z"/>

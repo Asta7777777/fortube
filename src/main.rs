@@ -11,6 +11,8 @@ mod monitor;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+mod network;
+#[cfg(windows)]
 mod paint;
 mod pixels;
 #[cfg(windows)]

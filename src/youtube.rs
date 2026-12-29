@@ -16,7 +16,7 @@ pub struct Playback {
     pub sources: Vec<Source>,
 }
 
-fn media_url(s: &str) -> bool {
+pub fn media_url(s: &str) -> bool {
     let Some((host, path)) = s.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
         return false;
     };
@@ -31,7 +31,7 @@ fn media_url(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
 
-// Prefer the best 720p-or-lower source. Reserve a retry for an independent
+// Prefer 360p for a small playback surface. Reserve a retry for an independent
 // combined MP4, so a failed adaptive audio request cannot take it down too.
 fn candidates(data: &Value) -> Vec<Source> {
     let mut tracks = Vec::new();
@@ -69,7 +69,7 @@ fn candidates(data: &Value) -> Vec<Source> {
         }
     }
     tracks.retain(|(_, muxed, _, _)| *muxed || audio.is_some());
-    tracks.sort_by_key(|(h, muxed, h264, _)| std::cmp::Reverse((*h, *muxed, *h264)));
+    tracks.sort_by_key(|(h, muxed, h264, _)| (h.abs_diff(360), !*muxed, !*h264));
     if tracks.first().is_some_and(|t| !t.1) {
         if let Some(i) = tracks.iter().position(|t| t.1) {
             tracks.swap(1, i);
@@ -91,7 +91,7 @@ fn candidates(data: &Value) -> Vec<Source> {
     sources
 }
 
-pub fn transfer(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback> {
+pub fn snapshot(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback> {
     if response.len() > 512 * 1024 {
         return Err(T::ResponseLimit);
     }
@@ -107,9 +107,7 @@ pub fn transfer(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback>
         return Err(T::Denied);
     }
     let sources = candidates(&v["streamingData"]);
-    if sources.is_empty() {
-        return Err(T::NoStream);
-    }
+
     let position = v["time"]
         .as_f64()
         .filter(|t| (0.0..86400.0).contains(t))
@@ -136,6 +134,16 @@ pub fn transfer(mut clip: Clip, response: &str, volume: u8) -> Outcome<Playback>
     })
 }
 #[cfg(test)]
+fn transfer(clip: Clip, response: &str, volume: u8) -> Outcome<Playback> {
+    let s = snapshot(clip, response, volume)?;
+    if s.sources.is_empty() {
+        Err(T::NoStream)
+    } else {
+        Ok(s)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -151,18 +159,18 @@ mod tests {
         {"url":format!("{PREFIX}audio"),"mimeType":"audio/mp4; codecs=\"mp4a\""}]}})
     }
     #[test]
-    fn tries_a_combined_stream_if_adaptive_fails() {
+    fn low_memory_prefers_combined_360p_before_adaptive() {
         let mut v = page();
         let data = &mut v["streamingData"];
         let choices = candidates(data);
         assert_eq!(choices.len(), 2);
-        assert_eq!(choices[0].video, format!("{PREFIX}video"));
+        assert_eq!(choices[1].video, format!("{PREFIX}video"));
         assert_eq!(
-            choices[0].audio.as_ref().unwrap(),
+            choices[1].audio.as_ref().unwrap(),
             &format!("{PREFIX}audio")
         );
-        assert_eq!(choices[1].video, format!("{PREFIX}combined"));
-        assert!(choices[1].audio.is_none());
+        assert_eq!(choices[0].video, format!("{PREFIX}combined"));
+        assert!(choices[0].audio.is_none());
         data["adaptiveFormats"][2]["mimeType"] = "audio/webm".into();
         assert_eq!(candidates(data).len(), 1);
         assert!(candidates(data)[0].audio.is_none());

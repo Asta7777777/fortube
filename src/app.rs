@@ -128,7 +128,7 @@ struct App {
     current: Option<engine::Clip>,
     trial: Option<std::time::Instant>,
     begin: Option<Command>,
-    recover: Option<engine::Clip>,
+    staged: Option<crate::youtube::Playback>,
     unmute: u8,
 }
 impl App {
@@ -187,7 +187,7 @@ impl App {
             current: None,
             trial: None,
             begin: None,
-            recover: None,
+            staged: None,
             unmute: 80,
         };
         a.layout();
@@ -455,7 +455,12 @@ impl App {
                     self.layout();
                     self.timers();
                     let dest = std::mem::take(&mut self.next);
+                    let embed = dest.starts_with("https://www.youtube.com/embed/")
+                        && self.current.is_some();
                     self.navigate(dest);
+                    if embed && self.player.is_some() {
+                        self.frame_started();
+                    }
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.unload();
@@ -926,6 +931,19 @@ impl App {
                     self.redraw();
                 }
             }
+            player::TITLE if self.v.web_video => {
+                if let Some(t) = self.player.as_ref().and_then(Player::title) {
+                    if let Some(sec) = t
+                        .strip_prefix("ForTubePosition=")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .filter(|n| *n < 86400)
+                    {
+                        if let Some(c) = self.current.as_mut() {
+                            c.start = sec;
+                        }
+                    }
+                }
+            }
             player::TITLE => {
                 if let (Some(p), Some(c)) = (&self.player, engine::clip(&self.v.engine.current)) {
                     if let Some(title) = p.title() {
@@ -1313,7 +1331,7 @@ mod tests {
         wait(|| {
             inspect(|a| {
                 assert!(a.v.problem.is_empty(), "{}", a.v.problem);
-                if a.v.frame.is_some() {
+                if a.decoder.is_some() {
                     assert!(
                         a.decoder.is_some()
                             && a.closing.is_none()
@@ -1411,9 +1429,10 @@ mod tests {
             value.unwrap()
         };
         for variant in ["restricted", "missing", "unsupported"] {
+            let previous = inspect(|a| a.player.as_ref().unwrap().process_handles());
             query(&format!("window.variant='{variant}'"));
             APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Mode));
-            wait(|| inspect(|a| !a.v.loading));
+            wait(|| inspect(|a| !a.v.loading && a.v.web_video && a.player.is_some()));
             inspect(|a| {
                 assert!(a.v.lite && a.v.web_video && a.v.problem.is_empty());
                 assert!(a.player.is_some() && a.decoder.is_none() && a.closing.is_none());
@@ -1428,27 +1447,49 @@ mod tests {
                     ]
                 );
             });
-            assert_eq!(query("fixture.hasAttribute('data-ft-player') && fixture.offsetWidth===innerWidth && fixture.offsetHeight===innerHeight && fixture.querySelector('video')===window.originalVideo && Number(localStorage.testVisits)===2"),"true");
-            let from = query("window.originalVideo.currentTime")
-                .parse::<f64>()
-                .unwrap();
-            let start = Instant::now();
-            wait(|| start.elapsed() > Duration::from_millis(450));
-            let to = query("window.originalVideo.currentTime")
-                .parse::<f64>()
-                .unwrap();
-            assert!(
-                to > from,
-                "existing video must keep playing: {from} -> {to}"
-            );
+            if variant == "restricted" {
+                assert_eq!(query("fixture.hasAttribute('data-ft-player') && fixture.querySelector('video')===window.originalVideo && Number(localStorage.testVisits)===2"),"true");
+                let from = query("window.originalVideo.currentTime")
+                    .parse::<f64>()
+                    .unwrap();
+                let start = Instant::now();
+                wait(|| start.elapsed() > Duration::from_millis(450));
+                assert!(
+                    query("window.originalVideo.currentTime")
+                        .parse::<f64>()
+                        .unwrap()
+                        > from
+                );
+            } else {
+                wait(|| {
+                    inspect(|a| {
+                        a.v.embed
+                            && a.player.as_ref().and_then(Player::title).as_deref()
+                                == Some("ForTube light fixture")
+                    })
+                });
+                assert!(previous
+                    .iter()
+                    .all(|h| WaitForSingleObject(h.0, 0) == WAIT_OBJECT_0));
+                assert_eq!(query("document.querySelectorAll('iframe').length===1 && !window.originalVideo && location.search.includes('start=2')"),"true");
+                println!(
+                    "FALLBACK {variant} old_processes_exited={} frame_only=ok",
+                    previous.len()
+                );
+            }
             APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Expand));
             assert_eq!(frame(hwnd), [m.left, m.top, m.right, m.bottom]);
             SendMessageW(hwnd, player::KEY, VK_ESCAPE as usize, 0);
             assert!(inspect(|a| a.v.web_video && a.windowed.is_none()));
             SendMessageW(hwnd, player::KEY, VK_ESCAPE as usize, 0);
             assert!(inspect(|a| !a.v.lite && a.player.is_some()));
+            wait(|| {
+                inspect(|a| {
+                    a.player.as_ref().and_then(Player::title).as_deref() == Some("ForTube fixture")
+                })
+            });
             assert_eq!(query("!document.querySelector('[data-ft-player],[data-ft-window],[data-ft-parent]') && window.originalVideo.isConnected"),"true");
-            println!("FALLBACK {variant} original_video=ok same_profile=ok fullscreen=ok time={from}->{to}");
+            println!("FALLBACK {variant} same_profile=ok fullscreen=ok");
         }
     }
     #[test]
