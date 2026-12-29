@@ -4,15 +4,13 @@ mod app;
 mod catalog;
 mod engine;
 #[cfg(windows)]
+mod fullscreen;
+#[cfg(windows)]
 mod monitor;
 #[cfg(windows)]
 mod paint;
-mod pixels;
 #[cfg(windows)]
 mod player;
-#[cfg(windows)]
-mod sound;
-mod youtube;
 
 #[cfg(windows)]
 fn main() {

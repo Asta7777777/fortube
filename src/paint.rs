@@ -22,27 +22,20 @@ pub enum Action {
     Tasks,
     Menu,
     Search,
-    OpenFile,
-    Recent,
+    Home,
+    Subs,
     Unload,
     Mode,
     Back,
-    Choose(usize),
-    Toggle,
-    Rewind,
-    Forward,
-    Quieter,
-    Louder,
-    Mute,
-    Scrub,
-    Expand,
+    Recent(usize),
     Sort(usize),
     Row(usize),
     All,
     Rescan,
     Skip,
     Stop,
-
+    Install,
+    Package,
     Watch,
     Startup,
     Exit,
@@ -54,25 +47,10 @@ pub type Map = Vec<(RECT, Action)>;
 #[derive(Default)]
 pub struct View {
     pub tasks: bool,
-    pub title: String,
-    pub direct_file: bool,
-    pub width: u32,
-    pub height: u32,
-    pub duration: u64,
-    pub frame: Option<crate::player::Frame>,
-    pub volume: u8,
-    pub paused: bool,
-    pub sound: bool,
-    pub ended: bool,
-    pub eco: bool,
-    pub browse: bool,
-    pub offset: usize,
-    pub list_title: String,
-    pub results: Vec<crate::youtube::Item>,
-    pub recent: Vec<crate::youtube::Item>,
+    pub titles: Vec<(String, String)>,
     pub active: bool,
     pub loading: bool,
-
+    pub missing: bool,
     pub scan: bool,
     pub game: bool,
     pub busy: bool,
@@ -82,10 +60,9 @@ pub struct View {
     pub sort: usize,
     pub scroll: usize,
     pub native: u64,
-    pub high_water: u64,
-
+    pub runtime: Option<u64>,
     pub snap: Snapshot,
-
+    pub engine: Engine,
     pub notice: String,
     pub problem: String,
 }
@@ -114,6 +91,47 @@ fn ram(n: u64) -> String {
     } else {
         format!("{} МБ", n.div_ceil(MB))
     }
+}
+// Compare what is actually displayed. Byte-level working set changes
+// otherwise invalidate the entire process list every two seconds.
+pub fn same_reading(a: u64, b: u64) -> bool {
+    if a < 1024 * MB && b < 1024 * MB {
+        a.div_ceil(MB) == b.div_ceil(MB)
+    } else {
+        a == b || ram(a) == ram(b)
+    }
+}
+pub fn same_runtime(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_reading(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+pub fn meter_rect(width: i32, dpi: i32) -> RECT {
+    RECT {
+        left: scale(402, dpi),
+        top: 0,
+        right: scale(logical(width, dpi) - 68, dpi),
+        bottom: scale(56, dpi),
+    }
+}
+pub fn paint_meter(dc: HDC, width: i32, dpi: i32, v: &View, dirty: RECT) -> bool {
+    let area = meter_rect(width, dpi);
+    if dirty.left < area.left || dirty.right > area.right || dirty.bottom > area.bottom {
+        return false;
+    }
+    let c = Canvas {
+        d: dc,
+        dpi,
+        w: logical(width, dpi),
+        h: 56,
+        v,
+        map: vec![],
+    };
+    c.fill(402, 0, c.w - 470, 56, INK);
+    c.meter();
+    true
 }
 fn rate(r: Option<f64>) -> String {
     r.map(|n| format!("{n:.1}%").replace('.', ","))
@@ -235,6 +253,27 @@ impl Canvas<'_> {
         );
         self.label(x, y, w, h, s, 16, c, 650, DT_CENTER);
     }
+    fn meter(&self) {
+        let (w, v) = (self.w, self.v);
+        let status = if v.loading {
+            "Запуск…".into()
+        } else if v.active {
+            v.runtime.map(ram).unwrap_or_else(|| "…".into())
+        } else {
+            "выгружен".into()
+        };
+        self.label(
+            402,
+            0,
+            w - 470,
+            56,
+            &format!("ForTube  {}    /    Плеер  {}", ram(v.native), status),
+            14,
+            0xd4d3e6,
+            500,
+            DT_RIGHT,
+        );
+    }
     fn header(&mut self) {
         use Action::*;
         let (w, v) = (self.w, self.v);
@@ -278,219 +317,51 @@ impl Canvas<'_> {
                 self.fill(x + 13, 52, len - 26, 4, LIME);
             }
         }
-        let status = if v.loading {
-            "Открываю…".to_owned()
-        } else if v.frame.is_some() {
-            format!(
-                "{}p  ·  {}",
-                v.height,
-                if v.ended {
-                    "Готово"
-                } else if v.paused {
-                    "Пауза"
-                } else {
-                    "Видео"
-                }
-            )
-        } else {
-            "Rust  /  x64".into()
-        };
-        let memory = if v.high_water > 0 {
-            format!("RAM  {}    /    макс. {}", ram(v.native), ram(v.high_water))
-        } else {
-            format!("{status}     /     RAM  {}", ram(v.native))
-        };
-        self.label(406, 0, w - 480, 56, &memory, 14, 0xd4d3e6, 550, DT_RIGHT);
+        self.meter();
         self.button(Menu, w - 56, 0, 56, 56, "•••", INK, WHITE);
     }
-    fn playback(&mut self) {
+    fn video(&mut self) {
         use Action::*;
         let (w, h, v) = (self.w, self.h, self.v);
-        self.fill(0, 56, w, 50, 0xe9e9ef);
-        self.button(Back, 8, 62, 46, 38, "←", PAPER, INK);
-        self.fill(60, 62, w - 367, 38, WHITE);
-        self.button(Search, w - 377, 62, 70, 38, "Найти", PLUM, WHITE);
-        if v.direct_file {
-            self.label(w - 300, 62, 154, 38, "Исходное", 15, MUTED, 600, DT_CENTER);
-        } else {
+        if v.active {
+            self.fill(0, 56, w, 50, 0xe9e9ef);
+            self.button(Back, 8, 62, 46, 38, "←", PAPER, INK);
+            self.fill(60, 62, w - 367, 38, WHITE);
+            self.button(Search, w - 377, 62, 70, 38, "Найти", PLUM, WHITE);
             self.button(
                 Mode,
                 w - 300,
                 62,
                 154,
                 38,
-                if v.eco { "До 360p" } else { "До 720p" },
+                if v.engine.full {
+                    "Весь YouTube"
+                } else {
+                    "Только видео"
+                },
                 PAPER,
                 INK,
             );
-        }
-        self.button(Unload, w - 139, 62, 131, 38, "Закрыть", INK, WHITE);
-        if v.browse {
-            self.label(28, 114, w - 200, 40, &v.list_title, 21, INK, 720, 0);
-            self.label(
-                w - 190,
-                114,
-                160,
-                40,
-                &format!("{} видео", v.results.len()),
-                14,
-                MUTED,
-                550,
-                DT_RIGHT,
-            );
-            let visible = result_rows(h);
-            for (j, (i, r)) in v
-                .results
-                .iter()
-                .enumerate()
-                .skip(v.offset)
-                .take(visible)
-                .enumerate()
-            {
-                let y = 160 + 64 * j as i32;
-                if self.hit(Choose(i), 0, y, w, 64) {
-                    self.fill(0, y, w, 64, LILAC);
-                }
-                self.fill(25, y, w - 50, 1, LINE);
-                self.label(25, y, 42, 64, &format!("{:02}", i + 1), 17, PLUM, 660, 0);
-                self.label(72, y + 4, w - 230, 33, &r.title, 17, INK, 660, 0);
-                self.label(72, y + 35, w - 230, 20, &r.by, 14, MUTED, 400, 0);
-                self.label(w - 142, y, 78, 64, &r.length, 15, MUTED, 600, DT_RIGHT);
-                self.poly(
-                    &[(w - 46, y + 24), (w - 46, y + 40), (w - 33, y + 32)],
+            self.button(Unload, w - 139, 62, 131, 38, "Выгрузить", INK, WHITE);
+            if v.loading || !v.problem.is_empty() {
+                self.label(
+                    20,
+                    BAR + 50,
+                    w - 40,
+                    60,
+                    if v.problem.is_empty() {
+                        "Открываю плеер…"
+                    } else {
+                        &v.problem
+                    },
+                    20,
                     PLUM,
+                    650,
+                    DT_CENTER,
                 );
             }
-            self.fill(0, h - 50, w, 50, INK);
-            self.label(
-                28,
-                h - 50,
-                w - 360,
-                50,
-                "Выбери видео для воспроизведения",
-                15,
-                WHITE,
-                500,
-                0,
-            );
-            if v.offset > 0 {
-                self.button(Prev, w - 285, h - 50, 124, 50, "↑  Назад", INK, LIME);
-            }
-            if v.offset + visible < v.results.len() {
-                self.button(Next, w - 155, h - 50, 145, 50, "Дальше  ↓", INK, LIME);
-            }
             return;
         }
-        self.fill(0, BAR, w, h - BAR, 0x0b0b12);
-        if !v.problem.is_empty() || v.loading {
-            self.label(
-                24,
-                BAR + 50,
-                w - 48,
-                h - BAR - 196,
-                if v.problem.is_empty() {
-                    "Открываю видео…"
-                } else {
-                    &v.problem
-                },
-                18,
-                WHITE,
-                600,
-                DT_CENTER,
-            );
-            self.button(Back, w / 2 - 104, h / 2 + 68, 208, 46, "Назад", LIME, INK);
-            return;
-        }
-        self.hit(Toggle, 0, BAR, w, h - BAR - 90);
-        self.fill(0, h - 90, w, 90, INK);
-        self.label(23, h - 90, w - 172, 32, &v.title, 15, WHITE, 640, 0);
-        self.label(
-            w - 162,
-            h - 90,
-            140,
-            32,
-            &format!("{} × {}", v.width, v.height),
-            14,
-            0xc0bfd6,
-            500,
-            DT_RIGHT,
-        );
-        self.fill(24, h - 54, w - 48, 4, DARK);
-        let ms = v.frame.as_ref().map(|f| f.ms).unwrap_or_default();
-        if let Some(p) = ((w - 48) as u64)
-            .saturating_mul(ms.min(v.duration))
-            .checked_div(v.duration)
-        {
-            let progress = p as i32;
-            self.fill(24, h - 54, progress, 4, LIME);
-            self.fill(22 + progress, h - 57, 5, 10, LIME);
-            self.hit(Scrub, 23, h - 62, w - 46, 19);
-        }
-        self.button(
-            Toggle,
-            14,
-            h - 43,
-            103,
-            39,
-            if v.ended {
-                "Заново"
-            } else if v.paused {
-                "Играть"
-            } else {
-                "Пауза"
-            },
-            INK,
-            LIME,
-        );
-        self.button(Rewind, 120, h - 43, 57, 39, "−10", INK, WHITE);
-        self.button(Forward, 179, h - 43, 57, 39, "+10", INK, WHITE);
-        self.label(
-            251,
-            h - 43,
-            w - 542,
-            39,
-            &format!("{}   /   {}", timestamp(ms), timestamp(v.duration)),
-            15,
-            0xd8d8e6,
-            550,
-            0,
-        );
-        if v.sound {
-            self.button(Quieter, w - 276, h - 43, 34, 39, "−", INK, WHITE);
-            self.button(
-                Mute,
-                w - 242,
-                h - 43,
-                66,
-                39,
-                &format!("{}%", v.volume),
-                INK,
-                WHITE,
-            );
-            self.button(Louder, w - 176, h - 43, 34, 39, "+", INK, WHITE);
-        } else {
-            self.label(
-                w - 280,
-                h - 43,
-                135,
-                39,
-                "Без звука",
-                14,
-                0xc5c4db,
-                500,
-                DT_CENTER,
-            );
-        }
-        self.button(Expand, w - 136, h - 43, 126, 39, "Размер  ↗", INK, WHITE);
-    }
-    fn video(&mut self) {
-        use Action::*;
-        let (w, h, v) = (self.w, self.h, self.v);
-        if v.active {
-            self.playback();
-            return;
-        }
-
         self.fill(0, 56, w, 219, PLUM);
         for i in 0..4 {
             let x = w - 178 + i * 52;
@@ -507,7 +378,7 @@ impl Canvas<'_> {
             146,
             w - 225,
             34,
-            "Вставь ссылку YouTube или введи запрос для поиска",
+            "Вставь ссылку на видео или введи запрос для поиска",
             18,
             WHITE,
             400,
@@ -516,70 +387,136 @@ impl Canvas<'_> {
         self.fill(39, 207, w - 212, 61, WHITE);
         self.button(Search, w - 172, 207, 133, 61, "Найти  →", LIME, INK);
         self.fill(39, 268, w - 78, 7, 0x382bb8);
-        self.label(
-            40,
-            289,
-            w - 80,
-            36,
-            if v.problem.is_empty() {
-                "БЫСТРЫЙ ДОСТУП"
-            } else {
-                &v.problem
-            },
-            14,
-            if v.problem.is_empty() { MUTED } else { HOT },
-            650,
-            0,
-        );
-        for (i, (a, name, desc, c)) in [
-            (OpenFile, "Открыть файл", "Локальное видео MP4", 0xf8314a),
-            (Recent, "Недавние", "Видео YouTube за этот сеанс", PLUM),
-            (
-                Mode,
-                if v.eco {
-                    "Экономия  ·  360p"
+        if v.missing {
+            self.label(
+                39,
+                296,
+                w - 78,
+                46,
+                "Не удалось открыть WebView2",
+                24,
+                INK,
+                700,
+                0,
+            );
+            self.label(
+                39,
+                345,
+                w - 78,
+                38,
+                "Установи или восстанови WebView2 Runtime и повтори запуск видео.",
+                17,
+                MUTED,
+                400,
+                0,
+            );
+            self.button(
+                Package,
+                39,
+                400,
+                300,
+                49,
+                "Установить через WinGet",
+                PLUM,
+                WHITE,
+            );
+            self.button(Install, 357, 400, 240, 49, "Сайт Microsoft  ↗", PLUM, WHITE);
+        } else {
+            self.label(
+                40,
+                289,
+                w - 80,
+                36,
+                if v.problem.is_empty() {
+                    "БЫСТРЫЙ ДОСТУП"
                 } else {
-                    "Баланс  ·  720p"
+                    &v.problem
                 },
-                "Сменить предел качества YouTube",
-                0x007564,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 329 + i as i32 * 62;
-            if self.hit(a, 39, y, w - 78, 62) {
-                self.fill(39, y, w - 78, 62, LILAC);
-            }
-            self.fill(39, y, w - 78, 1, LINE);
-            match i {
-                0 => {
-                    self.fill(47, y + 20, 34, 23, c);
-                    self.poly(&[(60, y + 25), (60, y + 38), (71, y + 31)], WHITE);
-                }
-                1 => {
-                    for n in 0..3 {
-                        self.fill(47 + n * 4, y + 38 - n * 8, 34 - n * 8, 4, c);
-                    }
-                }
-                _ => self.poly(
-                    &[
-                        (47, y + 34),
-                        (65, y + 15),
-                        (65, y + 27),
-                        (80, y + 27),
-                        (59, y + 49),
-                        (59, y + 35),
-                    ],
-                    c,
+                14,
+                if v.problem.is_empty() { MUTED } else { HOT },
+                650,
+                0,
+            );
+            for (i, (a, name, desc, c)) in [
+                (Home, "Главная YouTube", "Лента и вход в аккаунт", 0xf8314a),
+                (Subs, "Подписки", "Новые видео каналов", PLUM),
+                (
+                    Mode,
+                    if v.engine.full {
+                        "Весь YouTube"
+                    } else {
+                        "Только видео"
+                    },
+                    if v.engine.full {
+                        "Включить лёгкий режим"
+                    } else {
+                        "Открывать полные страницы"
+                    },
+                    0x007564,
                 ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = 329 + i as i32 * 62;
+                if self.hit(a, 39, y, w - 78, 62) {
+                    self.fill(39, y, w - 78, 62, LILAC);
+                }
+                self.fill(39, y, w - 78, 1, LINE);
+                match i {
+                    0 => {
+                        self.fill(47, y + 20, 34, 23, c);
+                        self.poly(&[(60, y + 25), (60, y + 38), (71, y + 31)], WHITE);
+                    }
+                    1 => {
+                        for n in 0..3 {
+                            self.fill(47 + n * 4, y + 38 - n * 8, 34 - n * 8, 4, c);
+                        }
+                    }
+                    _ => self.poly(
+                        &[
+                            (47, y + 34),
+                            (65, y + 15),
+                            (65, y + 27),
+                            (80, y + 27),
+                            (59, y + 49),
+                            (59, y + 35),
+                        ],
+                        c,
+                    ),
+                }
+                self.label(101, y, 232, 61, name, 19, INK, 650, 0);
+                self.label(338, y, w - 455, 61, desc, 16, MUTED, 400, 0);
+                self.label(w - 93, y, 45, 61, "→", 24, PLUM, 600, DT_CENTER);
             }
-            self.label(101, y, 232, 61, name, 19, INK, 650, 0);
-            self.label(338, y, w - 455, 61, desc, 16, MUTED, 400, 0);
-            self.label(w - 93, y, 45, 61, "→", 24, PLUM, 600, DT_CENTER);
+            self.fill(39, 515, w - 78, 1, LINE);
+            let mut y = 535;
+            for (i, c) in v.engine.recent.iter().enumerate() {
+                if y + 40 > h - 57 {
+                    break;
+                }
+                self.button(
+                    Recent(i),
+                    39,
+                    y,
+                    w - 78,
+                    39,
+                    &format!(
+                        "▶    Снова открыть   ·   {}    /    {}:{:02}",
+                        v.titles
+                            .iter()
+                            .find(|(id, _)| id == &c.id)
+                            .map(|p| &p.1)
+                            .unwrap_or(&c.id),
+                        c.start / 60,
+                        c.start % 60
+                    ),
+                    LILAC,
+                    INK,
+                );
+                y += 46;
+            }
         }
-        self.fill(39, 515, w - 78, 1, LINE);
         self.fill(0, h - 50, w, 50, INK);
         self.fill(34, h - 29, 9, 9, if v.watching { LIME } else { MUTED });
         self.label(
@@ -1058,63 +995,6 @@ impl Canvas<'_> {
         }
     }
 }
-pub fn playback_rect(w: i32, h: i32, dpi: i32) -> RECT {
-    RECT {
-        left: 0,
-        top: scale(BAR, dpi),
-        right: w,
-        bottom: h - scale(90, dpi),
-    }
-}
-pub fn result_rows(h: i32) -> usize {
-    ((h - 210) / 64).max(1) as usize
-}
-fn timestamp(ms: u64) -> String {
-    let t = ms / 1000;
-    if t < 3600 {
-        format!("{:02}:{:02}", t / 60, t % 60)
-    } else {
-        format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
-    }
-}
-pub unsafe fn frame(dc: HDC, r: RECT, f: &crate::player::Frame) {
-    let (a, b) = (r.right - r.left, r.bottom - r.top);
-    if a <= 0 || b <= 0 {
-        return;
-    }
-    let mut info = BITMAPINFO::default();
-    let hdr = &mut info.bmiHeader;
-    hdr.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    hdr.biWidth = (f.stride / 4) as i32;
-    hdr.biHeight = -(f.h as i32);
-    hdr.biBitCount = 32;
-    hdr.biPlanes = 1;
-    let (mut w, mut h) = (a, b);
-    if i64::from(a) * f.h as i64 > i64::from(b) * f.w as i64 {
-        w = (b as i64 * f.w as i64 / f.h as i64) as i32
-    } else {
-        h = (a as i64 * f.h as i64 / f.w as i64) as i32;
-    }
-    let x = r.left + (a - w) / 2;
-    let y = r.top + (b - h) / 2;
-    SetStretchBltMode(dc, COLORONCOLOR);
-    StretchDIBits(
-        dc,
-        x,
-        y,
-        w,
-        h,
-        0,
-        0,
-        f.w as i32,
-        f.h as i32,
-        f.pixels.as_ptr().cast(),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
-}
-
 pub fn draw(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map {
     let mut c = Canvas {
         d: dc,
@@ -1134,7 +1014,11 @@ pub fn draw(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map {
     c.map
 }
 pub unsafe fn paint(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map {
-    let h = height;
+    let h = if v.active && !v.tasks && !v.loading && v.problem.is_empty() {
+        scale(BAR, dpi).min(height)
+    } else {
+        height
+    };
     let buf = CreateCompatibleDC(dc);
     let bmp = CreateCompatibleBitmap(dc, width, h);
     if bmp.is_null() || buf.is_null() {
@@ -1148,86 +1032,12 @@ pub unsafe fn paint(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map
     }
     let old = SelectObject(buf, bmp);
     let map = draw(buf, width, height, dpi, v);
-    if !v.tasks && v.active && !v.browse && v.problem.is_empty() {
-        if let Some(f) = &v.frame {
-            frame(buf, playback_rect(width, height, dpi), f)
-        }
-    }
     BitBlt(dc, 0, 0, width, h, buf, 0, 0, SRCCOPY);
     SelectObject(buf, old);
     DeleteObject(bmp);
     DeleteDC(buf);
     map
 }
-#[cfg(test)]
-pub unsafe fn screenshot(v: &View, name: &str) {
-    std::fs::create_dir_all("out").unwrap();
-    let tasks = v.tasks;
-    let (w, h, dpi) = (1075, 815, 120);
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biPlanes = 1;
-    let dc = CreateCompatibleDC(null_mut());
-    let mut ptr = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
-    assert!(!ptr.is_null());
-    let old = SelectObject(dc, bitmap);
-    let map = draw(dc, w, h, dpi, v);
-    assert!(map
-        .iter()
-        .any(|e| e.1 == if tasks { Action::Stop } else { Action::Search }));
-    if !tasks {
-        let (x, y, width, height) = edit(logical(w, dpi), v.active);
-        Canvas {
-            d: dc,
-            dpi,
-            w,
-            h,
-            map: vec![],
-            v,
-        }
-        .label(
-            x,
-            y,
-            width,
-            height,
-            "Ссылка YouTube или запрос",
-            18,
-            MUTED,
-            400,
-            0,
-        );
-    }
-    if let Some(f) = &v.frame {
-        frame(dc, playback_rect(w, h, dpi), f);
-    }
-    GdiFlush();
-    let data = std::slice::from_raw_parts(ptr.cast::<u8>(), (w * h * 4) as usize);
-    let rgb: Vec<_> = data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|x| [x[2], x[1], x[0]])
-        .collect();
-    let mut writer = png::Encoder::new(
-        std::fs::File::create(format!("out/{name}.png")).unwrap(),
-        w as u32,
-        h as u32,
-    );
-    writer.set_color(png::ColorType::Rgb);
-    writer
-        .write_header()
-        .unwrap()
-        .write_image_data(&rgb)
-        .unwrap();
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,8 +1046,7 @@ mod tests {
         unsafe {
             std::fs::create_dir_all("out").unwrap();
             let mut v = View {
-                native: 14 * MB,
-                eco: true,
+                native: 6 * MB,
                 watching: true,
                 game: true,
                 ..Default::default()
@@ -1269,10 +1078,69 @@ mod tests {
                     ],
                 });
             }
+            let (w, h, dpi) = (1075, 815, 120);
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biPlanes = 1;
+            let dc = CreateCompatibleDC(null_mut());
+            let mut ptr = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+            assert!(!ptr.is_null());
+            let old = SelectObject(dc, bitmap);
             for (tasks, name) in [(false, "start"), (true, "preview")] {
                 v.tasks = tasks;
-                screenshot(&v, name);
+                let map = draw(dc, w, h, dpi, &v);
+                assert!(map
+                    .iter()
+                    .any(|e| e.1 == if tasks { Action::Stop } else { Action::Search }));
+                if !tasks {
+                    let (x, y, width, height) = edit(logical(w, dpi), false);
+                    Canvas {
+                        d: dc,
+                        dpi,
+                        w,
+                        h,
+                        map: vec![],
+                        v: &v,
+                    }
+                    .label(
+                        x,
+                        y,
+                        width,
+                        height,
+                        "Ссылка YouTube или запрос",
+                        18,
+                        MUTED,
+                        400,
+                        0,
+                    );
+                }
+                GdiFlush();
+                let data = std::slice::from_raw_parts(ptr.cast::<u8>(), (w * h * 4) as usize);
+                let rgb: Vec<_> = data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|x| [x[2], x[1], x[0]])
+                    .collect();
+                let mut writer = png::Encoder::new(
+                    std::fs::File::create(format!("out/{name}.png")).unwrap(),
+                    w as u32,
+                    h as u32,
+                );
+                writer.set_color(png::ColorType::Rgb);
+                writer
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&rgb)
+                    .unwrap();
             }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
         }
     }
 }

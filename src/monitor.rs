@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
-pub const CLASS: &str = "ForTube.Native.3";
+pub const CLASS: &str = "ForTube.Native.2";
 pub const REVIEW: u32 = WM_APP + 47;
 pub const LIMIT: usize = 1024;
 pub fn wide(s: &str) -> Vec<u16> {
@@ -124,7 +124,7 @@ unsafe fn target(h: HANDLE) -> Option<Target> {
     let (born, _) = times(h)?;
     Some(Target { pid, born, group })
 }
-pub fn processes(mut check: impl FnMut(u32, &str) -> bool) -> bool {
+fn processes(mut check: impl FnMut(u32, &[u16]) -> bool) -> bool {
     unsafe {
         let snap = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
         if snap.0 == INVALID_HANDLE_VALUE {
@@ -136,7 +136,7 @@ pub fn processes(mut check: impl FnMut(u32, &str) -> bool) -> bool {
             return false;
         }
         loop {
-            if check(e.th32ProcessID, &string(&e.szExeFile)) {
+            if check(e.th32ProcessID, &e.szExeFile) {
                 return true;
             }
             if Process32NextW(snap.0, &mut e) == 0 {
@@ -147,7 +147,24 @@ pub fn processes(mut check: impl FnMut(u32, &str) -> bool) -> bool {
     }
 }
 pub fn game() -> bool {
-    processes(|pid, name| is_game(name) && unsafe { same_session(pid) })
+    // Do not allocate a String for every process in a periodic snapshot.
+    processes(|pid, name| game_name(name) && unsafe { same_session(pid) })
+}
+fn game_name(name: &[u16]) -> bool {
+    let mut ascii = [0u8; 64];
+    if name.first().copied().map(|n| n | 32) != Some(b'f' as u16) {
+        return false;
+    }
+    for (i, &unit) in name.iter().take(ascii.len()).enumerate() {
+        if unit == 0 {
+            return std::str::from_utf8(&ascii[..i]).is_ok_and(is_game);
+        }
+        if unit > 127 {
+            return false;
+        }
+        ascii[i] = unit as u8;
+    }
+    false
 }
 unsafe fn mem(h: HANDLE) -> u64 {
     let mut m: PROCESS_MEMORY_COUNTERS_EX2 = zeroed();
@@ -163,20 +180,16 @@ unsafe fn mem(h: HANDLE) -> u64 {
         0
     }
 }
-/// Use the full resident working set for our own meter, including shared pages.
-/// This matches Process.WorkingSet64 in the release benchmark on every OS.
 pub fn my_ram() -> u64 {
+    unsafe { mem(GetCurrentProcess()) }
+}
+pub fn process_ram(pid: u32) -> u64 {
     unsafe {
-        let mut counters: PROCESS_MEMORY_COUNTERS = zeroed();
-        if K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ) != 0
-        {
-            counters.WorkingSetSize as u64
-        } else {
+        let h = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+        if h.0.is_null() {
             0
+        } else {
+            mem(h.0)
         }
     }
 }
@@ -253,7 +266,7 @@ pub fn sample() -> Snapshot {
         let gpu = Counters::start();
         let start = Instant::now();
         processes(|pid, n| {
-            if app_for(n).is_some() && same_session(pid) {
+            if app_for(&string(n)).is_some() && same_session(pid) {
                 let h = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
                 if !h.0.is_null() {
                     if let Some(t) = times(h.0) {
@@ -422,6 +435,17 @@ pub fn finished(h: &Owned) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fast_game_match_is_exact() {
+        assert!(game_name(&wide("fortniteclient-win64-shipping.exe")));
+        assert!(game_name(&wide(
+            "FortniteClient-Win64-Shipping_EAC_EOS.exe"
+        )));
+        assert!(!game_name(&wide("FortniteClient-Win64-Shipping.exe.old")));
+        assert!(!game_name(&wide("FortniteLauncher.exe")));
+        assert!(!game_name(&wide("Fortniteюмор.exe")));
+        assert!(!game_name(&[]));
+    }
     #[test]
     fn rejects_unconfirmed() {
         assert_eq!(helper(null_mut(), 0), 0);
