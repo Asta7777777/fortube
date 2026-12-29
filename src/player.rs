@@ -61,9 +61,24 @@ const TEST_URL: &str = "https://io.github.asta7777777.fortube/embed/ForTube_000"
 #[cfg(test)]
 const TEST_DOCUMENT: &str = r#"<!doctype html>
 <title>ForTube loading</title>
+<script>
+function ready(frame) {
+    const inner = frame.contentDocument;
+    function settled() {
+        if (document.fullscreenElement === frame && inner.fullscreenElement) {
+            document.title = 'ForTube fullscreen';
+        } else if (!document.fullscreenElement && !inner.fullscreenElement) {
+            document.title = 'ForTube fixture';
+        }
+    }
+    inner.addEventListener('fullscreenchange', settled);
+    document.addEventListener('fullscreenchange', settled);
+    settled();
+}
+</script>
 <body style="margin:0">
 <iframe style="width:100vw;height:100vh;border:0" allow="fullscreen" allowfullscreen
- onload="document.title='ForTube fixture'"
+ onload="ready(this)"
  srcdoc="<body style='margin:0'><video muted style='width:100vw;height:100vh'></video></body>"></iframe>"#;
 
 unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> Result<()> {
@@ -440,7 +455,10 @@ impl Player {
     pub fn test_leave(&self) {
         unsafe {
             self.web
-                .ExecuteScript(w!("document.exitFullscreen()"), None)
+                .ExecuteScript(
+                    w!("document.querySelector('iframe').contentDocument.exitFullscreen()"),
+                    None,
+                )
                 .unwrap();
         }
     }

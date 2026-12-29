@@ -208,7 +208,11 @@ impl App {
         }
     }
     unsafe fn slow_timer(&self) {
-        if self.v.watching || (self.windowed.is_none() && IsWindowVisible(self.hwnd) != 0) {
+        if self.v.watching
+            || (self.windowed.is_none()
+                && IsWindowVisible(self.hwnd) != 0
+                && IsIconic(self.hwnd) == 0)
+        {
             SetTimer(self.hwnd, 1, 2000, None);
         } else {
             KillTimer(self.hwnd, 1);
@@ -701,6 +705,9 @@ impl App {
         let hwnd = self.hwnd;
         match msg {
             WM_SIZE => {
+                if !self.v.watching {
+                    self.slow_timer();
+                }
                 if wp == SIZE_MINIMIZED as usize {
                     if let Some(p) = &self.player {
                         p.layout(
@@ -773,8 +780,12 @@ impl App {
             }
             WM_TIMER if wp == 1 => {
                 if self.v.watching {
-                    self.v.game = monitor::game();
-                    if self.game.tick(self.v.game) {
+                    let running = monitor::game();
+                    if self.v.game != running && self.v.tasks {
+                        self.redraw();
+                    }
+                    self.v.game = running;
+                    if self.game.tick(running) {
                         self.show(true);
                     }
                 }
@@ -1105,6 +1116,13 @@ mod tests {
             println!("FULLSCREEN test request, escape={escape}");
             inspect(|a| a.player.as_ref().unwrap().test_request());
             wait(|| inspect(|a| a.windowed.is_some()));
+            // The native event can arrive before the child document has
+            // finished entering or exiting. Exercise both ends of the bridge.
+            wait(|| {
+                inspect(|a| {
+                    a.player.as_ref().unwrap().title().as_deref() == Some("ForTube fullscreen")
+                })
+            });
             assert!(inspect(|a| a.player.as_ref().unwrap().fullscreen()));
             check();
             if escape {
@@ -1113,7 +1131,13 @@ mod tests {
                 inspect(|a| a.player.as_ref().unwrap().test_leave());
             }
             wait(|| inspect(|a| a.windowed.is_none() && !a.player.as_ref().unwrap().fullscreen()));
+            wait(|| {
+                inspect(|a| {
+                    a.player.as_ref().unwrap().title().as_deref() == Some("ForTube fixture")
+                })
+            });
             restored();
+            println!("FULLSCREEN native and iframe restored escape={escape}");
         }
         println!(
             "FULLSCREEN iframe=ok bounds={}x{} exit=dom+esc",

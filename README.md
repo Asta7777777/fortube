@@ -31,9 +31,18 @@ Paste a YouTube link, open your subscriptions or check which apps are using memo
 
 ## Fullscreen in 2.1
 
-Click the fullscreen button in the YouTube player to fill the **current monitor**. Both the video-only player and the regular YouTube page support it. ForTube hides its toolbar, search box and Windows frame. Use **Esc** or the player button to return to the same window. **F11** toggles the entire player area, even when the site has no fullscreen control.
+| Control | What happens |
+| --- | --- |
+| YouTube fullscreen button | The video fills the current monitor in **Video only** and **Full YouTube**. The ForTube toolbar, search box and Windows frame disappear. |
+| **Esc** or the player’s exit button | The video stays open. The window returns to its previous size, position and maximized state. |
+| **F11** | Toggle the entire player area, including when a site control is unavailable. |
+| **Processes** from the tray | Restore the window and review background apps without unloading the player. |
+
+This stable release continues the 2.0 interface. The [3.0 native player experiment](https://github.com/Asta7777777/fortube/tree/v3.0.0-beta.1) remains available separately.
 
 ## Start here
+
+**Upgrading from 2.0?** Choose **Exit** in the old tray menu before replacing the EXE. ForTube reuses your existing YouTube profile. If Windows startup is enabled, keep the same executable path.
 
 1. Download **ForTube.exe** to a folder you want to keep. Open it normally on Windows 10 or 11 x64.
 2. Paste a video link and press **Enter**. A search opens YouTube results. The first tab also has shortcuts to Home and Subscriptions.
@@ -58,20 +67,11 @@ Use **•••** to pin the window, change game detection or opt into Windows s
 
 Rust and Win32 handle the interface. One on-demand WebView2 controller hosts YouTube and requests the lower memory target when available. Video still needs a Chromium renderer and a decoder.
 
-| Windows check in 2.0 | Observed memory | What was counted |
-| --- | ---: | --- |
-| Native start screen | 13.7 MiB | Release executable working set four seconds after launch. No browser child process. |
-| YouTube Home | 505 MiB | WebView2 processes in the same run, sampled six seconds after startup. |
-| Continuous video playback | Unverified | YouTube requested an account check on the hosted runner. |
+- The player sends events when a page or title changes. This removes the old 350 ms polling timer during playback.
+- Fullscreen skips process memory queries for the toolbar. In a window, the meter only repaints when the displayed values change.
+- With game detection off, the status timer stops in fullscreen, in the tray and while minimized. The active watcher checks process names in place without building hundreds of strings.
 
-**The 50–100 MiB target for active playback remains unverified.** If the embedded player requests sign-in, switch to Full YouTube and try the official sign-in button. Some accounts or networks may still be unable to play videos.
-
-<details>
-<summary>How these figures were measured</summary>
-
-[This Windows Server 2022 run](https://github.com/Asta7777777/fortube/actions/runs/52354085072) opened the release EXE separately from the video test. The test host used an additional 24–25 MiB. The embedded player loaded a sign-in challenge using 359 MiB of WebView2 memory. That reading covers the challenge page only. The meter uses private working sets when available and falls back to working sets, which can count shared pages more than once. Actual memory use and frame rates vary by video, hardware and runtime version.
-
-</details>
+The 50–100 MiB target for active playback remains unverified. A full YouTube page can use hundreds of megabytes. For an example, see the Windows measurements in the [build logs](https://github.com/Asta7777777/fortube/actions/workflows/windows.yml). `WINDOW` records the release executable’s working set four seconds after launch. `HOME_VIEW` records the test host and the separate player processes a few seconds after the player starts. The meter uses private working sets when available and falls back to working sets, which can count shared pages more than once.
 
 **Compare on your PC.** Play the same video at the same resolution for a minute in each mode. Check both memory counters in the header. Switching tabs keeps the player alive. **Unload** closes it.
 
@@ -109,6 +109,6 @@ cargo build --release --locked
 | `ForTube.exe --review` | Open the process list |
 | `ForTube.exe --watch` | Start in the tray |
 
-The [Windows workflow](.github/workflows/windows.yml) builds the executable, runs the native tests, captures both panels and checks for browser processes at startup. Each new version with matching release notes ships with a SHA-256 checksum. Verify a download with `Get-FileHash .\ForTube.exe -Algorithm SHA256` and compare it with `SHA256SUMS.txt` from the same release.
+The [Windows workflow](.github/workflows/windows.yml) builds the executable, runs the native tests, captures both panels and checks for browser processes at startup. Set `$env:FORTUBE_VIDEO_CHECK = "1"` before running the tests to exercise the real WebView2 controller with a temporary profile, YouTube Home and a local fullscreen fixture. The fixture checks the monitor rectangle, player bounds, hidden controls, normal and maximized restoration, and switching to the process review. Each new version with matching release notes ships with a SHA-256 checksum. Verify a download with `Get-FileHash .\ForTube.exe -Algorithm SHA256` and compare it with `SHA256SUMS.txt` from the same release.
 
 <sub>ForTube is an independent utility. YouTube, Google, Fortnite, Epic Games and other names belong to their respective owners.</sub>

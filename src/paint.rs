@@ -1042,6 +1042,22 @@ pub unsafe fn paint(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map
 mod tests {
     use super::*;
     #[test]
+    fn meter_changes_only_when_the_label_changes() {
+        for (a, b) in [
+            (0, 1),
+            (12, MB),
+            (MB, MB + 1),
+            (1024 * MB - 1, 1024 * MB),
+            (1024 * MB, 1025 * MB),
+            (1024 * MB, 1030 * MB),
+        ] {
+            assert_eq!(same_reading(a, b), ram(a) == ram(b));
+            assert_eq!(same_runtime(Some(a), Some(b)), ram(a) == ram(b));
+        }
+        assert!(!same_runtime(None, Some(0)));
+        assert!(same_runtime(None, None));
+    }
+    #[test]
     fn capture_views() {
         unsafe {
             std::fs::create_dir_all("out").unwrap();
