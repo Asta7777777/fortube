@@ -1373,6 +1373,8 @@ mod tests {
                     let compact = Instant::now();
                     wait(|| compact.elapsed() > Duration::from_secs(6));
                     log("AFTER");
+                    wait(|| compact.elapsed() > Duration::from_secs(15));
+                    log("SETTLED");
                     APP.with_borrow_mut(|a| a.as_mut().unwrap().action(Action::Unload));
                 }
             }

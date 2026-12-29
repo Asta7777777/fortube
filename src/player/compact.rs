@@ -11,6 +11,7 @@ const ENTER: &str = r#"(() => {
         'html:not(:fullscreen) [data-ft-parent]{transform:none!important;contain:none!important;filter:none!important;perspective:none!important;clip-path:none!important;overflow:visible!important;will-change:auto!important;isolation:auto!important;z-index:auto!important}',
         'html:not(:fullscreen) [data-ft-player]{position:fixed!important;inset:0!important;margin:0!important;padding:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;transform:none!important;z-index:2147483640!important;overflow:hidden!important;border-radius:0!important;background:#000!important}',
         'html:not(:fullscreen) [data-ft-player] video.html5-main-video{width:100vw!important;height:100vh!important;top:0!important;left:0!important;object-fit:contain!important}',
+        'html[data-ft-window] :is(#cinematics,#cinematics-theater-container,ytd-mini-guide-renderer):not([data-ft-parent]){display:none!important}',
         'html[data-ft-window] ytd-watch-flexy :is(#secondary,#below,#comments):not([data-ft-parent]){display:none!important}'
     ].join('\n'));
     const originals = new WeakMap();
@@ -84,16 +85,25 @@ const ENTER: &str = r#"(() => {
 impl Player {
     pub fn release_cache(&self) {
         unsafe {
-            // One delayed request, after layout and image references are gone.
-            let _ = self.web.CallDevToolsProtocolMethod(
-                w!("Memory.simulatePressureNotification"),
-                w!("{\"level\":\"moderate\"}"),
-                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| {
-                    #[cfg(test)]
-                    println!("CACHE {result:?}");
-                    result
-                })),
-            );
+            // Reclaim disposable browser caches and unreachable JS objects once.
+            // Never trim working sets, suspend the tab or clear site data.
+            for (method, params) in [
+                (
+                    w!("Memory.simulatePressureNotification"),
+                    w!("{\"level\":\"critical\"}"),
+                ),
+                (w!("HeapProfiler.collectGarbage"), w!("{}")),
+            ] {
+                let _ = self.web.CallDevToolsProtocolMethod(
+                    method,
+                    params,
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| {
+                        #[cfg(test)]
+                        println!("CACHE {result:?}");
+                        result
+                    })),
+                );
+            }
         }
     }
     pub fn compact(&self, enable: bool) {
