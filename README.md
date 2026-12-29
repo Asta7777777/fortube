@@ -3,9 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Asta7777777/fortube/releases/latest/download/ForTube-portable.zip"><strong>Download portable ZIP</strong></a>
-  &nbsp; · &nbsp;
-  <a href="https://github.com/Asta7777777/fortube/releases/latest/download/ForTube.exe">Standalone EXE</a>
+  <a href="https://github.com/Asta7777777/fortube/releases/latest/download/ForTube-Setup.exe"><strong>Install ForTube for Windows x64</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/Asta7777777/fortube/releases/latest">Release notes &amp; checksum</a>
   &nbsp; · &nbsp;
@@ -32,7 +30,7 @@ ForTube checks your Windows display language at launch. Russian Windows uses Rus
 
 ## Start here
 
-1. On Windows 10 or 11 x64, exit the old copy from the tray. Extract **ForTube-portable.zip**, leave **ForTube-tools** beside **ForTube.exe** and launch the EXE. The standalone download works without the extra format lookup. Keep the same path if you use Windows startup.
+1. On Windows 10 or 11 x64, exit the previous copy from the tray. Run **[ForTube-Setup.exe](https://github.com/Asta7777777/fortube/releases/latest/download/ForTube-Setup.exe)** and follow the wizard. Open **ForTube** from Start or the optional desktop shortcut. The default installation is per user and includes the video helper. No manual extraction is needed.
 2. Use YouTube’s sign-in button. ForTube reuses the 2.1 profile on every launch. The profile lives in `%LOCALAPPDATA%\ForTube\WebProfile`. Google controls session lifetime and [can restrict embedded sign-in](https://support.google.com/accounts/answer/7675428?hl=en).
 3. Start a video on YouTube. Click **Video only** above the player. ForTube checks the video ID, current time, pause state and volume before switching. ForTube tries the native player first when the video can be transferred. If an ad is playing or metadata is still loading, it checks again on the same video. Leaving Video only cancels the retry.
 4. Click **Fullscreen** for borderless video. Click **Full YouTube** in the control bar to return to the same watch page at the current position. Closing the window unloads the player and leaves the watcher in the tray when available.
@@ -66,18 +64,18 @@ On videos that need YouTube’s own player, ForTube tries a standalone embed in 
 
 | Native playback over HTTPS | Mean working set | Highest sample | WebView2 processes still running |
 | --- | ---: | ---: | ---: |
-| [360p test clip](tests/eco.mp4) | 44.53 MiB | 44.54 MiB | 0 |
-| [720p test clip](tests/clock.mp4) | 60.09 MiB | 61.41 MiB | 0 |
+| [360p test clip](tests/eco.mp4) | 44.43 MiB | 44.45 MiB | 0 |
+| [720p test clip](tests/clock.mp4) | 59.87 MiB | 61.10 MiB | 0 |
 
-The [3.3.0 Windows run](https://github.com/Asta7777777/fortube/actions/runs/52561969039) sampled the release-mode test process for three seconds per clip after all seven tracked browser processes had exited. These are short H.264 test patterns with silent AAC on a runner without an audio output device. The readings include shared resident pages and exclude startup, GPU memory and the optional lookup. They do not predict memory use for every YouTube video.
+The [3.3.1 Windows run](https://github.com/Asta7777777/fortube/actions/runs/52567880034) sampled the release-mode test process for three seconds per clip after all tracked browser processes had exited (six for 360p, seven for 720p). These are short H.264 test patterns with silent AAC on a runner without an audio output device. The readings include shared resident pages and exclude startup, GPU memory and the optional lookup. They do not predict memory use for every YouTube video.
 
-The runner did not confirm playback on the public YouTube watch page. Browser measurements are therefore separate. The loaded watch page and standalone embed showed about 561 MiB and 388 MiB respectively, including ForTube and the browser processes. Neither reading represents verified playback. The app adds its own working set to the private working sets of WebView2 processes where available.
+The runner did not confirm playback on the public YouTube watch page. Browser measurements are therefore separate. The loaded watch page and standalone embed showed about 567 MiB and 389 MiB respectively, including ForTube and the browser processes. Neither reading represents verified playback. The app adds its own working set to the private working sets of WebView2 processes where available.
 
 ### Compatible videos
 
 The Rust player checks direct MP4 and WebM streams up to 720p and 30 fps, including separate AAC or Opus tracks. WebM requires compatible Windows codecs. It also tries compatible HLS and DASH manifests through Windows media APIs. Support depends on the codecs installed. Native playback does not sync YouTube watch history. If the embed cannot play a video, choose **Full YouTube** to return to the watch page.
 
-The portable edition includes an optional copy of [yt-dlp 2026.12.12](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12). After the page’s sources fail, ForTube can ask it for format metadata for a public video by ID. The helper runs with browser cookies, plugins, external JavaScript runtimes and remote components disabled. It exits before ForTube starts playback. The app checks its SHA-256 digest and accepts only matching, unrestricted video metadata and supported media hosts. Remove **ForTube-tools** to disable this step. The folder includes the upstream binary, source archive, license and third-party notices.
+The installer and the optional portable ZIP include a copy of [yt-dlp 2026.12.12](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12). After the page’s sources fail, ForTube can ask it for format metadata for a public video by ID. The helper runs with browser cookies, plugins, external JavaScript runtimes and remote components disabled. It exits before ForTube starts playback. The app checks its SHA-256 digest and accepts only matching, unrestricted video metadata and supported media hosts. Remove **ForTube-tools** to disable this step. The folder includes the upstream binary, source archive, license and third-party notices.
 
 <details>
 <summary>See the unloaded player and shortcuts</summary>
@@ -105,7 +103,7 @@ This preview uses sample values. A real review starts with all applications unch
 <details>
 <summary><strong>Profile, privacy and removal</strong></summary>
 
-ForTube has no analytics or account server. YouTube, Google and WebView2 make their own network requests. The dedicated WebView2 profile is stored in `%LOCALAPPDATA%\ForTube\WebProfile`. To clear the local session, exit ForTube from the tray and remove that folder. The optional startup switch adds a per-user Windows Run entry pointing to this executable with `--watch`. Turn it off before moving or deleting the file.
+To uninstall, exit ForTube from the tray and remove it from **Windows Settings → Apps → Installed apps**. Your local YouTube sign-in profile is kept for reinstalls. ForTube has no analytics or account server. YouTube, Google and WebView2 make their own network requests. The dedicated WebView2 profile is stored in `%LOCALAPPDATA%\ForTube\WebProfile`. To clear the local session, exit ForTube from the tray and remove that folder. The optional startup switch adds a per-user Windows Run entry pointing to this executable with `--watch`. Turn it off before moving or deleting the file.
 
 </details>
 
@@ -128,6 +126,8 @@ cargo build --release --locked
 
 The [Windows workflow](.github/workflows/windows.yml) builds and launches the EXE, checks its startup modes and measures a full switch using a temporary profile. Set `$env:FORTUBE_VIDEO_CHECK = "1"` before `cargo test --release --locked -- --test-threads=1 --nocapture` to include the WebView2 lifecycle tests. The [12-second test pattern](tests/clock.mp4) contains 720p video and silent AAC audio. The tests verify process exit, frame presentation, seeking, both fullscreen modes and profile storage after restarting the browser.
 
-The ForTube executable is unsigned. Run `Get-FileHash .\ForTube-portable.zip -Algorithm SHA256` or `Get-FileHash .\ForTube.exe -Algorithm SHA256` and compare the result with **SHA256SUMS.txt** from the same release.
+The [installer workflow](.github/workflows/installer.yml) checks the released files, compiles [ForTube.iss](installer/ForTube.iss) with Inno Setup 6 and tests installation, launch, upgrade and removal on Windows. The installer uses Russian on Russian Windows and English otherwise. It adds no background service.
+
+The installer is unsigned. Compare the output of `Get-FileHash .\ForTube-Setup.exe -Algorithm SHA256` with **ForTube-Setup.exe.sha256** on the same release. **SHA256SUMS.txt** covers the optional portable ZIP and standalone EXE. The standalone EXE omits the extra public format lookup.
 
 <sub>ForTube is an independent utility. YouTube, Google, Fortnite, Epic Games and other names belong to their respective owners.</sub>
