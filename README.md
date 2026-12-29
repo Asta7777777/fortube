@@ -14,24 +14,28 @@
 
 # Browse with your account. Watch in Rust.
 
-Open ForTube and pick a video from your YouTube feed. Click **Только видео** to move the current video to the Rust player in the same window. No copying a URL or signing in a second time. ForTube waits for its WebView2 processes to exit before it starts decoding.
+Open ForTube and pick a video from your YouTube feed. Click **Video only** to move the current video to the Rust player in the same window. No copying a URL or signing in a second time. ForTube waits for its WebView2 processes to exit before it starts decoding.
 
 | In the app | What you get |
 | --- | --- |
-| **Весь YouTube** · Full YouTube | Your feed, search, subscriptions and the official Google sign-in page in a dedicated WebView2 profile. |
-| **Только видео** · Video only | The video fills the window down to a compact playback bar. ForTube uses Windows codecs, a Rust playback loop and a small set of reusable buffers. |
-| **На весь экран** · Fullscreen | The entire current monitor. Press **Esc** to restore the previous size and position. |
-| **Процессы** · Processes | A native review of background applications. Launching Fortnite can open this tab automatically. |
+| **Full YouTube** | Your feed, search, subscriptions and the official Google sign-in page in a dedicated WebView2 profile. |
+| **Video only** | The video fills the window down to a compact playback bar. ForTube uses Windows codecs, a Rust playback loop and a small set of reusable buffers. |
+| **Fullscreen** | The entire current monitor. Press **Esc** to restore the previous size and position. |
+| **Processes** | A native review of background applications. Launching Fortnite can open this tab automatically. |
 
 > [!IMPORTANT]
-> Native playback requires a compatible, directly available MP4 stream. Support varies by video, region, account and YouTube’s current player. If a stream is unavailable, choose **Весь YouTube** to return to the site. ForTube never silently starts a second browser to play it.
+> Native playback requires a compatible, directly available MP4 stream. Support varies by video, region, account and YouTube’s current player. If a stream is unavailable, choose **Full YouTube** to return to the site. ForTube never silently starts a second browser to play it.
+
+## Language
+
+ForTube checks your Windows display language at launch. Russian Windows uses Russian. All other languages, including English and Finnish, use English. The app also requests the matching browser interface language. YouTube can use the language set on your account. Changing your keyboard layout has no effect.
 
 ## Start here
 
 1. On Windows 10 or 11 x64, exit the old ForTube instance from the tray and replace **ForTube.exe**. Open the new file normally. Keep the same path if you use Windows startup.
 2. Use YouTube’s sign-in button. ForTube reuses the 2.1 profile on every launch. The profile lives in `%LOCALAPPDATA%\ForTube\WebProfile`. Google controls session lifetime and [can restrict embedded sign-in](https://support.google.com/accounts/answer/7675428?hl=en).
-3. Start a video on YouTube. Click **Только видео** above the player. ForTube takes the video ID, time, pause state and volume when available, then closes the web controller. The native player seeks to the nearest whole second when supported.
-4. Click **На весь экран** for borderless video. Click **Весь YouTube** in the control bar to return to the same watch page at the current position. Closing the window unloads the player and leaves the watcher in the tray when available.
+3. Start a video on YouTube. Click **Video only** above the player. ForTube takes the video ID, time, pause state and volume when available, then closes the web controller. The native player seeks to the nearest whole second when supported.
+4. Click **Fullscreen** for borderless video. Click **Full YouTube** in the control bar to return to the same watch page at the current position. Closing the window unloads the player and leaves the watcher in the tray when available.
 
 **Requirements.** The site needs [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If it is missing, ForTube offers WinGet and an official installer link. Chrome and the Edge browser are optional. The native engine uses Windows Media Foundation with H.264 and AAC support.
 
@@ -56,7 +60,11 @@ The full YouTube site keeps its own controls. In native mode, click the timeline
 
 The site and the native decoder have separate lifetimes. ForTube listens for the WebView2 browser exit event and checks the process handles it opened for its own profile. Other apps using WebView2 are left alone. While minimized or on the process tab, the decoder skips converting unseen frames. Audio can continue.
 
-The [first Windows handoff run](https://github.com/Asta7777777/fortube/actions/runs/52509268780) verified the exit of six WebView2 processes before playback. The test switched at two seconds, checked fullscreen, sought to eight seconds and verified that a local storage marker survived a browser restart. The marker tests profile persistence without using anyone’s Google account. The 50–100 MiB target applies to the native player. Full YouTube can use hundreds of megabytes.
+### Windows checks
+
+[The 3.0 Windows run](https://github.com/Asta7777777/fortube/actions/runs/52510067555) closed all **seven** observed WebView2 processes before the first native frame. The test player averaged **57.6 MiB** of working memory over three seconds of a local 720p test pattern. The test also sought to eight seconds and verified a local storage marker after restarting the browser. The full site can use hundreds of megabytes.
+
+YouTube requested sign-in on the hosted runner. These checks do not verify a Google account or establish a memory limit for live YouTube playback.
 
 ### Compatible videos
 
@@ -64,11 +72,20 @@ The Rust player accepts directly supplied H.264 MP4 video up to 720p and 30 fps 
 
 Keep using the full YouTube page for live streams, protected or restricted videos, unsupported codecs, comments, captions and account-specific features. Native playback does not sync YouTube watch history. The search field remains available in site mode.
 
+<details>
+<summary>See the unloaded player and shortcuts</summary>
+
+[![English shortcuts view after unloading YouTube](docs/start.png)](docs/start.png)
+
+Choose **Unload** to release the player and keep the process watcher. Choose **YouTube Home** to reopen your feed.
+
+</details>
+
 ## Before a match
 
 [![ForTube process review with example selections](docs/preview.png)](docs/preview.png)
 
-The Windows UI is in Russian. This preview uses sample values. A real review starts with all applications unchecked.
+This preview uses sample values. A real review starts with all applications unchecked.
 
 - ForTube checks for Fortnite every two seconds. Three detections trigger a single review. Six misses reset the watcher. Detection never starts playback or stops apps.
 - The [catalog](src/catalog.rs) groups **129 executable names into 78 applications**, including Medal, Chrome, Epic Games Launcher, Wallpaper Engine, Discord and Spotify. Each snapshot samples CPU and GPU activity. Click a column heading to sort, scroll for more, or press **F5** for a fresh snapshot and selection.

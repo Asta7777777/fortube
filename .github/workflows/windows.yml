@@ -57,6 +57,15 @@ jobs:
         run: |
           cargo test --locked --release -- --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit 1 }
+      - name: Check the Russian UI and measure the 720p handoff over HTTPS
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[stream-check]')
+        shell: pwsh
+        env:
+          FORTUBE_VIDEO_CHECK: '1'
+          FORTUBE_CLOCK_COMMIT: ${{ github.sha }}
+        run: |
+          cargo test --locked --release --bin ForTube app::tests::one_window_lifecycle -- --exact --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit 1 }
       - name: Smoke test the shipped executable
         shell: pwsh
         run: |

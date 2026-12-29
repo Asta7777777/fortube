@@ -1003,6 +1003,7 @@ pub unsafe fn paint(dc: HDC, width: i32, height: i32, dpi: i32, v: &View) -> Map
 }
 #[cfg(test)]
 pub unsafe fn test_video(v: &View) {
+    let previous = crate::lang::current();
     crate::lang::set_for_test(crate::lang::Language::English);
     std::fs::create_dir_all("out").unwrap();
     let (w, h, dpi) = (1075, 815, 120);
@@ -1056,6 +1057,7 @@ pub unsafe fn test_video(v: &View) {
         .unwrap();
     SelectObject(dc, old);
     DeleteObject(bitmap);
+    crate::lang::set_for_test(previous);
     DeleteDC(dc);
 }
 #[cfg(test)]

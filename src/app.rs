@@ -1394,6 +1394,13 @@ mod tests {
     }
     #[test]
     fn one_window_lifecycle() {
+        let lang_id = if std::env::var_os("FORTUBE_CLOCK_COMMIT").is_some() {
+            0x0419
+        } else {
+            0x040b
+        };
+        crate::lang::set_for_test(crate::lang::Language::from_id(lang_id));
+        println!("UI_LANGUAGE {}", crate::lang::current().tag());
         unsafe {
             assert!(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0);
             let app = create().unwrap();

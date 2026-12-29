@@ -295,14 +295,24 @@ fn run(worker: &Worker, input: Playback) -> Outcome<()> {
         Some(s) => s,
         None => youtube::open(&clip)?,
     };
-    // Only the test target maps its reserved fixture to the local pattern.
+    // The test target can exercise the same pattern over the network.
+    // The shipping binary never accepts a test path or an arbitrary URL.
     #[cfg(test)]
     let path = if source.video == "https://fixture.googlevideo.com/videoplayback?fixture=clock" {
-        std::fs::canonicalize("tests/clock.mp4")
-            .map_err(|_| BAD_MEDIA)?
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .to_owned()
+        if let Ok(revision) = std::env::var("FORTUBE_CLOCK_COMMIT") {
+            assert!(revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()));
+            println!("HANDOFF fixture=HTTPS");
+            format!(
+                "https://raw.githubusercontent.com/Asta7777777/fortube/{revision}/tests/clock.mp4"
+            )
+        } else {
+            println!("HANDOFF fixture=local");
+            std::env::current_dir()
+                .map_err(|_| BAD_MEDIA)?
+                .join("tests/clock.mp4")
+                .to_string_lossy()
+                .into_owned()
+        }
     } else {
         source.video
     };
