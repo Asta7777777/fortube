@@ -894,7 +894,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         _ => {}
     }
-    let reply = APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut()?.message(msg, wp, lp));
+    let reply = APP
+        .try_with(|cell| cell.try_borrow_mut().ok()?.as_mut()?.message(msg, wp, lp))
+        .ok()
+        .flatten();
     // Native controls and COM can send synchronous messages while a command runs.
     if reply.is_none() && msg == WM_CLOSE {
         return 0;
@@ -1010,6 +1013,7 @@ mod tests {
         thread::sleep,
         time::{Duration, Instant},
     };
+    #[track_caller]
     unsafe fn wait(until: impl Fn() -> bool) {
         let start = Instant::now();
         let mut msg = MSG::default();
@@ -1066,29 +1070,6 @@ mod tests {
                 assert_eq!(before, a.player.as_ref().unwrap().test_bounds());
             });
         };
-        inspect(|a| a.player.as_ref().unwrap().test_document());
-        wait(|| {
-            inspect(|a| a.player.as_ref().unwrap().title().as_deref() == Some("ForTube fixture"))
-        });
-        for escape in [false, true] {
-            inspect(|a| a.player.as_ref().unwrap().test_click());
-            wait(|| inspect(|a| a.windowed.is_some()));
-            assert!(inspect(|a| a.player.as_ref().unwrap().fullscreen()));
-            check();
-            if escape {
-                SendMessageW(hwnd, player::KEY, VK_ESCAPE as usize, 0);
-            } else {
-                inspect(|a| a.player.as_ref().unwrap().test_leave());
-            }
-            wait(|| inspect(|a| a.windowed.is_none() && !a.player.as_ref().unwrap().fullscreen()));
-            restored();
-        }
-        println!(
-            "FULLSCREEN iframe=ok bounds={}x{} exit=dom+esc",
-            monitor.right - monitor.left,
-            monitor.bottom - monitor.top
-        );
-
         SendMessageW(hwnd, WM_KEYDOWN, VK_F11 as usize, 0);
         SendMessageW(hwnd, WM_KEYDOWN, VK_F11 as usize, 1 << 30);
         check();
@@ -1116,6 +1097,29 @@ mod tests {
         SendMessageW(hwnd, OPEN, 0, 0);
         restored();
         println!("FULLSCREEN f11=ok maximize=ok review=ok");
+        inspect(|a| a.player.as_ref().unwrap().test_document());
+        wait(|| {
+            inspect(|a| a.player.as_ref().unwrap().title().as_deref() == Some("ForTube fixture"))
+        });
+        for escape in [false, true] {
+            println!("FULLSCREEN test request, escape={escape}");
+            inspect(|a| a.player.as_ref().unwrap().test_request());
+            wait(|| inspect(|a| a.windowed.is_some()));
+            assert!(inspect(|a| a.player.as_ref().unwrap().fullscreen()));
+            check();
+            if escape {
+                SendMessageW(hwnd, player::KEY, VK_ESCAPE as usize, 0);
+            } else {
+                inspect(|a| a.player.as_ref().unwrap().test_leave());
+            }
+            wait(|| inspect(|a| a.windowed.is_none() && !a.player.as_ref().unwrap().fullscreen()));
+            restored();
+        }
+        println!(
+            "FULLSCREEN iframe=ok bounds={}x{} exit=dom+esc",
+            monitor.right - monitor.left,
+            monitor.bottom - monitor.top
+        );
     }
     #[test]
     fn one_window_lifecycle() {

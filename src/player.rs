@@ -56,6 +56,16 @@ fn frame_page(url: &str) -> Option<String> {
 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" allowfullscreen></iframe></body></html>"#
     ))
 }
+#[cfg(test)]
+const TEST_URL: &str = "https://io.github.asta7777777.fortube/embed/ForTube_000";
+#[cfg(test)]
+const TEST_DOCUMENT: &str = r#"<!doctype html>
+<title>ForTube loading</title>
+<body style="margin:0">
+<iframe style="width:100vw;height:100vh;border:0" allow="fullscreen" allowfullscreen
+ onload="document.title='ForTube fixture'"
+ srcdoc="<body style='margin:0'><video muted style='width:100vw;height:100vh'></video></body>"></iframe>"#;
+
 unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> Result<()> {
     use windows::Win32::System::Com::IStream;
     use windows_sys::Win32::UI::Shell::SHCreateMemStream;
@@ -65,21 +75,34 @@ unsafe fn frame_handler(web: &ICoreWebView2, env: &ICoreWebView2Environment) -> 
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     )?;
     let mut token = 0;
-    web.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move|_,args|{
-        let Some(args)=args else{return Ok(())};
-        let mut uri=PWSTR::null();args.Request()?.Uri(&mut uri)?;
-        let url=take_pwstr(uri);
-        let page=frame_page(&url).unwrap_or_default();
-        let response=if page.is_empty(){
-            context.CreateWebResourceResponse(None,404,w!("Not Found"),w!("Cache-Control: no-store"))?
-        }else{
-            let raw=SHCreateMemStream(page.as_ptr(),page.len() as u32);
-            if raw.is_null(){return Err(windows_core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))}
-            let data=IStream::from_raw(raw);
-            context.CreateWebResourceResponse(&data,200,w!("OK"),w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n"))?
-        };
-        args.SetResponse(&response)
-    })),&mut token)
+    web.add_WebResourceRequested(
+        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri = PWSTR::null();
+            args.Request()?.Uri(&mut uri)?;
+            let url = take_pwstr(uri);
+            let page = frame_page(&url).unwrap_or_default();
+            let headers = w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n");
+            #[cfg(test)]
+            let (page, headers) = if url == TEST_URL {
+                println!("FULLSCREEN serving local iframe");
+                (TEST_DOCUMENT.to_owned(), w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"))
+            } else {
+                (page, headers)
+            };
+            let response = if page.is_empty() {
+                context.CreateWebResourceResponse(None,404,w!("Not Found"),w!("Cache-Control: no-store"))?
+            } else {
+                let raw = SHCreateMemStream(page.as_ptr(),page.len() as u32);
+                if raw.is_null() {
+                    return Err(windows_core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+                }
+                let data=IStream::from_raw(raw);
+                context.CreateWebResourceResponse(&data,200,w!("OK"),headers)?
+            };
+            args.SetResponse(&response)
+        })), &mut token
+    )
 }
 #[cfg(test)]
 #[test]
@@ -216,6 +239,8 @@ impl Player {
         )?;
         web.add_ContainsFullScreenElementChanged(
             &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |_, _| {
+                #[cfg(test)]
+                println!("FULLSCREEN element changed");
                 PostMessageW(parent, SCREEN, 0, 0);
                 Ok(())
             })),
@@ -385,29 +410,30 @@ impl Player {
     // service, login, codec or media download required for this regression.
     pub fn test_document(&self) {
         unsafe {
-            self.web.NavigateToString(w!(r#"<!doctype html><body style="margin:0">
-<iframe style="width:100vw;height:100vh;border:0" allow="fullscreen" allowfullscreen
- onload="document.title='ForTube fixture'"
- srcdoc="<body style='margin:0' onclick='document.querySelector(&quot;video&quot;).requestFullscreen().catch(e=>parent.document.title=e.name)'><video style='width:100vw;height:100vh' muted></video></body>"></iframe>"#)).unwrap();
+            self.web.Navigate(&HSTRING::from(TEST_URL)).unwrap();
         }
     }
 
-    pub fn test_click(&self) {
+    pub fn test_request(&self) {
         assert_eq!(self.title().as_deref(), Some("ForTube fixture"));
-        for event in ["mousePressed", "mouseReleased"] {
-            let args =
-                format!(r#"{{"type":"{event}","x":32,"y":32,"button":"left","clickCount":1}}"#);
-            unsafe {
-                self.web
-                    .CallDevToolsProtocolMethod(
-                        w!("Input.dispatchMouseEvent"),
-                        &HSTRING::from(args),
-                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                            |result, _| result,
-                        )),
-                    )
-                    .unwrap();
-            }
+        assert_eq!(
+            self.source().as_deref(),
+            Some("https://www.youtube.com/embed/ForTube_000")
+        );
+        let args = r#"{"expression":"document.querySelector('iframe').contentDocument.querySelector('video').requestFullscreen().then(()=>true).catch(e=>e.message)","userGesture":true,"awaitPromise":true,"returnByValue":true}"#;
+        unsafe {
+            self.web
+                .CallDevToolsProtocolMethod(
+                    w!("Runtime.evaluate"),
+                    &HSTRING::from(args),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        |result, response| {
+                            println!("FULLSCREEN request {result:?} {response}");
+                            Ok(())
+                        },
+                    )),
+                )
+                .unwrap();
         }
     }
 
