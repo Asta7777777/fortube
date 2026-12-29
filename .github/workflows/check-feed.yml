@@ -1,0 +1,48 @@
+name: Check public update feed
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-feed.yml']
+permissions:
+  contents: read
+jobs:
+  download:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the current release without executing it
+        shell: pwsh
+        run: |
+          # Isolate the production updater from the UI and skip the local install check.
+          New-Item -ItemType Directory probe/src | Out-Null
+          Copy-Item src/update.rs probe/src/update.rs
+          @'
+          [package]
+          name = "feed-check"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          serde_json = "1"
+          windows-sys = {version="0.61", features=["Win32_Foundation","Win32_Networking_WinHttp","Win32_Security_Cryptography","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
+          '@ | Set-Content probe/Cargo.toml
+          @'
+          mod monitor {
+              pub fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
+          }
+          mod update;
+          '@ | Set-Content probe/src/lib.rs
+          @'
+          #[test]
+          fn public_release() {
+              let package=fetch("0.0.0").expect("failed to retrieve a verified installer");
+              let path=package.path.clone();
+              println!("FEED verified bytes={}",fs::metadata(&path).unwrap().len());
+              drop(package);
+              assert!(!path.exists());
+          }
+          '@ | Add-Content probe/src/update.rs
+          cargo test --manifest-path probe/Cargo.toml -- --nocapture
