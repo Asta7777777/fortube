@@ -1,0 +1,33 @@
+name: Publish verified 3.4.1 installer
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-verified.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: ForTube-windows-x64
+          path: out
+          run-id: 52571944827
+          github-token: ${{ github.token }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD^ HEAD -- src installer Cargo.toml Cargo.lock
+          echo '91e684f3436cb67bae2feec5f73b69dcdd7b3c1b8a41c401d4374aef2d1fc9f2  out/ForTube-Setup.exe' | sha256sum --check
+          (cd out && sha256sum --check ForTube-Setup.exe.sha256)
+          gh release create v3.4.1 out/ForTube-Setup.exe out/ForTube-Setup.exe.sha256 --target "$GITHUB_SHA" --title 'ForTube 3.4.1 · Windows x64' --notes-file docs/releases/3.4.1.md --latest
+          gh release download v3.4.1 --dir published
+          cmp out/ForTube-Setup.exe published/ForTube-Setup.exe
+          (cd published && sha256sum --check ForTube-Setup.exe.sha256)
