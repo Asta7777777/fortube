@@ -9,15 +9,24 @@ permissions:
 jobs:
   download:
     runs-on: windows-2022
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Fetch and verify the current release without executing it
+      - name: Test a real setup upgrade in a disposable Windows VM
         shell: pwsh
         run: |
-          # Isolate the production updater from the UI and skip the local install check.
+          $expected = (Get-Content Cargo.toml | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\ForTube'
+          $exe = Join-Path $dir 'ForTube.exe'
+          if (Test-Path $dir) { throw 'Expected a clean runner' }
+          Invoke-WebRequest 'https://github.com/Asta7777777/fortube/releases/download/v3.4.0/ForTube-Setup.exe' -OutFile old.exe
+          if ((Get-FileHash old.exe).Hash -ne '84b1f4136319cb3e53dc2813bcb1b14080edcf595b189f5a9934040f2f113e91') { throw 'Base installer mismatch' }
+          $old = Start-Process .\old.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          if ($old.ExitCode -ne 0 -or (Get-Item $exe).VersionInfo.ProductVersion -ne '3.4.0') { throw 'Missing baseline' }
+          # Use the shipped download, verification and installation functions.
+          # The GUI is not started. The runner is disposable and has no personal data.
           New-Item -ItemType Directory probe/src | Out-Null
           Copy-Item src/update.rs probe/src/update.rs
           @'
@@ -38,11 +47,27 @@ jobs:
           @'
           #[test]
           fn public_release() {
-              let package=fetch("0.0.0").expect("failed to retrieve a verified installer");
-              let path=package.path.clone();
-              println!("FEED verified bytes={}",fs::metadata(&path).unwrap().len());
-              drop(package);
-              assert!(!path.exists());
+              for _ in 0..21 {
+                  if let Some(package)=fetch("3.4.0") {
+                      println!("FEED verified bytes={}",fs::metadata(&package.path).unwrap().len());
+                      *NEXT.lock().unwrap()=Some(package);
+                      install(false);
+                      return;
+                  }
+                  std::thread::sleep(std::time::Duration::from_secs(15));
+              }
+              panic!("New release unavailable");
           }
           '@ | Add-Content probe/src/update.rs
           cargo test --manifest-path probe/Cargo.toml -- --nocapture
+
+          if ($LASTEXITCODE) { exit 1 }
+          for ($i=0; $i -lt 40; $i++) {
+            if ((Test-Path $exe) -and (Get-Item $exe).VersionInfo.ProductVersion -eq $expected) { break }
+            Start-Sleep 1
+          }
+          if ((Get-Item $exe).VersionInfo.ProductVersion -ne $expected) { throw 'Version did not change' }
+          Start-Sleep 4
+          "FEED upgrade=3.4.0 to=$expected ok"
+          $un = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($un.ExitCode -ne 0) { throw 'Uninstall failed' }
